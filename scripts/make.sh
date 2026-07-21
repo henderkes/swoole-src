@@ -3,15 +3,66 @@ __CURRENT_DIR__=$(cd "$(dirname "$0")";pwd)
 __DIR__=$(cd "$(dirname "${__CURRENT_DIR__}")";pwd)
 __HAVE_ZTS__=$(php -v|grep ZTS)
 
-COMPILE_PARAMS="--enable-openssl \
+COMPILE_PARAMS=" \
 --enable-sockets \
 --enable-mysqlnd \
 --enable-swoole-curl \
 --enable-cares \
+--enable-zstd \
 --enable-swoole-pgsql \
 --enable-swoole-stdext \
+--with-swoole-firebird \
+--enable-uring-socket \
+--with-swoole-ssh2 \
+--enable-swoole-ftp \
 --with-swoole-odbc=unixODBC,/usr \
 --enable-swoole-sqlite"
+
+TEMP=$(getopt -o ad --long asan,debug:,oci -n "$0" -- "$@")
+
+if [ $? != 0 ]; then
+  echo "Parameter parsing failed!" >&2
+  exit 1
+fi
+
+eval set -- "$TEMP"
+
+while true; do
+  case "$1" in
+    -a|--asan)
+      ASAN=true
+      shift
+      ;;
+    -d|--debug)
+      DEBUG=true
+      shift
+      ;;
+    --oci)
+      OCI=true
+      shift
+      ;;
+    --)
+      shift
+      break
+      ;;
+    *)
+      echo "Unsupported parameters!"
+      exit 1
+      ;;
+  esac
+done
+
+if [ "$ASAN" = true ]; then
+      COMPILE_PARAMS="$COMPILE_PARAMS --enable-asan"
+fi
+
+if [ "$DEBUG" = true ]; then
+      COMPILE_PARAMS="$COMPILE_PARAMS --enable-debug"
+fi
+
+if [ "$OCI" = true ]; then
+      COMPILE_PARAMS="$COMPILE_PARAMS --with-swoole-oracle=instantclient,/usr/local/instantclient"
+fi
 
 if [ -n "$__HAVE_ZTS__" ]; then
     COMPILE_PARAMS="$COMPILE_PARAMS --enable-swoole-thread"

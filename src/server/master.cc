@@ -21,7 +21,11 @@
 #include "swoole_util.h"
 #include "swoole_hash.h"
 
+#include "swoole_api.h"
+
 #include <cassert>
+#include <net/if.h>
+#include <ifaddrs.h>
 
 using swoole::network::Address;
 using swoole::network::SendfileTask;
@@ -184,7 +188,6 @@ int Server::accept_connection(Reactor *reactor, Event *event) {
             return SW_OK;
         }
 
-#ifdef SW_USE_OPENSSL
         if (listen_host->ssl) {
             if (!listen_host->ssl_create(sock)) {
                 serv->abort_connection(reactor, listen_host, sock);
@@ -193,7 +196,6 @@ int Server::accept_connection(Reactor *reactor, Event *event) {
         } else {
             sock->ssl = nullptr;
         }
-#endif
 
         // add to connection_list
         Connection *conn = serv->add_connection(listen_host, sock, event->fd);
@@ -231,11 +233,9 @@ int Server::connection_incoming(Reactor *reactor, Connection *conn) const {
         conn->socket->read_timeout = port->max_idle_time;
         conn->socket->recv_timer = swoole_timer_add(sec2msec(port->max_idle_time), true, timeout_callback);
     }
-#ifdef SW_USE_OPENSSL
     if (conn->socket->ssl) {
         return reactor->add(conn->socket, SW_EVENT_READ);
     }
-#endif
     // delay receive, wait resume command
     if (!enable_delay_receive) {
         if (reactor->add(conn->socket, SW_EVENT_READ) < 0) {
@@ -351,7 +351,7 @@ void Server::add_http_compression_type(const std::string &type) {
     http_compression_types->emplace(type);
 }
 
-const char *Server::get_startup_error_message() {
+const char *Server::get_startup_error_message() const {
     auto error_msg = swoole_get_last_error_msg();
     if (strlen(error_msg) == 0 && swoole_get_last_error() > 0) {
         auto buf = sw_tg_buffer();
@@ -414,29 +414,32 @@ int Server::start_check() {
         send_timeout = SW_TIMER_MIN_SEC;
     }
     if (heartbeat_check_interval > 0) {
-        for (auto ls : ports) {
-            if (ls->heartbeat_idle_time == 0) {
-                ls->heartbeat_idle_time = heartbeat_check_interval * 2;
+        for (auto port : ports) {
+            if (port->heartbeat_idle_time == 0) {
+                port->heartbeat_idle_time = heartbeat_check_interval * 2;
             }
         }
     }
-    for (auto ls : ports) {
-        if (ls->protocol.package_max_length < SW_BUFFER_MIN_SIZE) {
-            ls->protocol.package_max_length = SW_BUFFER_MIN_SIZE;
+    for (auto port : ports) {
+        if (port->protocol.package_max_length < SW_BUFFER_MIN_SIZE) {
+            port->protocol.package_max_length = SW_BUFFER_MIN_SIZE;
         }
-        if (if_require_receive_callback(ls, onReceive != nullptr)) {
+        if (if_require_receive_callback(port, onReceive != nullptr)) {
             swoole_error_log(SW_LOG_WARNING, SW_ERROR_SERVER_INVALID_CALLBACK, "require 'onReceive' callback");
             return SW_ERR;
         }
-        if (if_require_packet_callback(ls, onPacket != nullptr)) {
+        if (if_require_packet_callback(port, onPacket != nullptr)) {
             swoole_error_log(SW_LOG_WARNING, SW_ERROR_SERVER_INVALID_CALLBACK, "require 'onPacket' callback");
             return SW_ERR;
         }
-        if (ls->heartbeat_idle_time > 0) {
-            int expect_heartbeat_check_interval = ls->heartbeat_idle_time > 2 ? ls->heartbeat_idle_time / 2 : 1;
+        if (port->heartbeat_idle_time > 0) {
+            int expect_heartbeat_check_interval = port->heartbeat_idle_time > 2 ? port->heartbeat_idle_time / 2 : 1;
             if (heartbeat_check_interval == 0 || heartbeat_check_interval > expect_heartbeat_check_interval) {
                 heartbeat_check_interval = expect_heartbeat_check_interval;
             }
+        }
+        if (port->open_websocket_protocol) {
+            port->websocket_settings.compression = websocket_compression;
         }
     }
 
@@ -515,7 +518,7 @@ void Server::store_listen_socket() {
 /**
  * only the memory of the Worker structure is allocated, no process is forked
  */
-int Server::create_task_workers() {
+bool Server::create_task_workers() {
     key_t key = 0;
     swIPCMode ipc_mode;
 
@@ -530,9 +533,14 @@ int Server::create_task_workers() {
 
     ProcessPool *pool = get_task_worker_pool();
     *pool = {};
+    auto cleanup = [this, pool]() {
+        destroy_task_workers();
+        *pool = {};
+    };
     if (pool->create(task_worker_num, key, ipc_mode) < 0) {
         swoole_warning("[Master] create task_workers failed");
-        return SW_ERR;
+        cleanup();
+        return false;
     }
 
     pool->set_max_request(task_max_request, task_max_request_grace);
@@ -543,7 +551,8 @@ int Server::create_task_workers() {
         char sockfile[sizeof(struct sockaddr_un)];
         snprintf(sockfile, sizeof(sockfile), "/tmp/swoole.task.%d.sock", gs->master_pid);
         if (get_task_worker_pool()->listen(sockfile, 2048) < 0) {
-            return SW_ERR;
+            cleanup();
+            return false;
         }
     }
 
@@ -553,30 +562,41 @@ int Server::create_task_workers() {
     task_results = static_cast<EventData *>(sw_shm_calloc(worker_num, sizeof(EventData)));
     if (!task_results) {
         swoole_warning("sw_shm_calloc(%d, %zu) for task_result failed", worker_num, sizeof(EventData));
-        return SW_ERR;
+        cleanup();
+        return false;
     }
     SW_LOOP_N(worker_num) {
         auto _pipe = new Pipe(true);
         if (!_pipe->ready()) {
-            sw_shm_free(task_results);
             delete _pipe;
-            return SW_ERR;
+            cleanup();
+            return false;
         }
         task_notify_pipes.emplace_back(_pipe);
     }
 
     if (!init_task_workers()) {
-        return SW_ERR;
+        cleanup();
+        return false;
     }
 
-    return SW_OK;
+    return true;
 }
 
-void Server::destroy_task_workers() const {
+void Server::destroy_task_workers() {
     if (task_results) {
         sw_shm_free(task_results);
+        task_results = nullptr;
     }
+    task_notify_pipes.clear();
     get_task_worker_pool()->destroy();
+}
+
+bool Server::create_event_workers() {
+    SW_LOOP_N(worker_num) {
+        create_worker(get_worker(i));
+    }
+    return true;
 }
 
 /**
@@ -585,28 +605,29 @@ void Server::destroy_task_workers() const {
  *  called when the manager process start.
  * @return: SW_OK|SW_ERR
  */
-int Server::create_user_workers() {
+bool Server::create_user_workers() {
     user_workers = static_cast<Worker *>(sw_shm_calloc(get_user_worker_num(), sizeof(Worker)));
     if (user_workers == nullptr) {
         swoole_sys_warning("sw_shm_calloc(%lu, %zu) for user_workers failed", get_user_worker_num(), sizeof(Worker));
-        return SW_ERR;
+        return false;
     }
 
     int i = 0;
     for (const auto worker : user_worker_list) {
         memcpy(&user_workers[i], worker, sizeof(user_workers[i]));
         create_worker(worker);
+        worker->type = SW_USER_WORKER;
         i++;
     }
 
-    return SW_OK;
+    return true;
 }
 
 /**
  * [Master]
  */
 void Server::create_worker(Worker *worker) {
-    worker->lock = new Mutex(Mutex::PROCESS_SHARED);
+    worker->lock = new Mutex(true);
     if (worker->pipe_object) {
         store_pipe_fd(worker->pipe_object);
     }
@@ -682,7 +703,7 @@ int Server::start() {
 
     running = true;
     // factory start
-    if (!factory->start()) {
+    if (!factory_->start()) {
         return SW_ERR;
     }
     // write PID file
@@ -778,6 +799,31 @@ Worker *Server::get_worker(uint16_t worker_id) const {
     return nullptr;
 }
 
+Worker *Server::get_worker_by_pid(pid_t worker_pid) const {
+    SW_LOOP_N(worker_num) {
+        Worker *worker = get_worker(i);
+        if (worker_pid == worker->pid) {
+            return worker;
+        }
+    }
+
+    if (get_task_worker_pool()->map_) {
+        const auto iter = get_task_worker_pool()->map_->find(worker_pid);
+        if (iter != get_task_worker_pool()->map_->end()) {
+            return iter->second;
+        }
+    }
+
+    if (!user_worker_map.empty()) {
+        const auto iter = user_worker_map.find(worker_pid);
+        if (iter != user_worker_map.end()) {
+            return iter->second;
+        }
+    }
+
+    return nullptr;
+}
+
 int Server::create() {
     if (is_created()) {
         return SW_ERR;
@@ -787,6 +833,10 @@ int Server::create() {
 
     if (swoole_isset_hook(SW_GLOBAL_HOOK_BEFORE_SERVER_CREATE)) {
         swoole_call_hook(SW_GLOBAL_HOOK_BEFORE_SERVER_CREATE, this);
+    }
+
+    if (!init_network_interface_addr_map()) {
+        return SW_ERR;
     }
 
     session_list = static_cast<Session *>(sw_shm_calloc(SW_SESSION_LIST_SIZE, sizeof(Session)));
@@ -862,17 +912,17 @@ int Server::create() {
     }
 
     if (is_base_mode()) {
-        factory = create_base_factory();
+        factory_ = create_base_factory();
     } else if (is_thread_mode()) {
-        factory = create_thread_factory();
+        factory_ = create_thread_factory();
     } else {
-        factory = create_process_factory();
+        factory_ = create_process_factory();
     }
-    if (!factory) {
+    if (!factory_) {
         return SW_ERR;
     }
 
-    if (task_worker_num > 0 && create_task_workers() < 0) {
+    if (task_worker_num > 0 && !create_task_workers()) {
         return SW_ERR;
     }
 
@@ -913,26 +963,38 @@ bool Server::shutdown() {
         return true;
     }
 
-    pid_t pid;
-    if (is_base_mode()) {
-        pid = get_manager_pid() == 0 ? get_master_pid() : get_manager_pid();
+    if (is_process_mode()) {
+        /**
+         * The working process may be using a non-root user, and it will not be possible to send a signal to the master
+         * process. A shutdown command must be sent via a pipe.
+         */
+        SendData _send{};
+        _send.info.type = SW_SERVER_EVENT_SHUTDOWN_SIGNAL;
+        if (is_process_mode()) {
+            return get_reactor_pipe_socket(0, 0)->send_async(&_send, sizeof(_send)) > 0;
+        }
     } else {
-        pid = get_master_pid();
-    }
+        pid_t pid;
+        if (is_base_mode()) {
+            pid = get_manager_pid() == 0 ? get_master_pid() : get_manager_pid();
+        } else {
+            pid = get_master_pid();
+        }
 
-    if (swoole_kill(pid, SIGTERM) < 0) {
-        swoole_error_log(
-            SW_LOG_WARNING, SW_ERROR_SYSTEM_CALL_FAIL, "failed to shutdown, kill(%d, SIGTERM) failed", pid);
-        return false;
+        if (swoole_kill(pid, SIGTERM) < 0) {
+            swoole_error_log(
+                SW_LOG_WARNING, SW_ERROR_SYSTEM_CALL_FAIL, "failed to shutdown, kill(%d, SIGTERM) failed", pid);
+            return false;
+        }
     }
 
     return true;
 }
 
-bool Server::signal_handler_reload(bool reload_all_workers) {
-    reload(reload_all_workers);
+bool Server::signal_handler_reload(bool reload_all_workers) const {
+    const auto rv = reload(reload_all_workers);
     sw_logger()->reopen();
-    return true;
+    return rv;
 }
 
 bool Server::signal_handler_read_message() const {
@@ -1020,7 +1082,7 @@ bool Server::signal_handler_child_exit() const {
         return false;
     }
     int status;
-    pid_t pid = waitpid(-1, &status, WNOHANG);
+    pid_t pid = ::sw_waitpid(-1, &status, WNOHANG);
     if (pid > 0 && pid == gs->manager_pid) {
         swoole_warning("Fatal Error: manager process exit. status=%d, signal=[%s]",
                        WEXITSTATUS(status),
@@ -1030,7 +1092,7 @@ bool Server::signal_handler_child_exit() const {
 }
 
 void Server::destroy() {
-    if (!factory) {
+    if (!factory_) {
         return;
     }
 
@@ -1054,7 +1116,7 @@ void Server::destroy() {
      * thread will keep waiting for the reactor thread to exit.
      */
     if (is_started()) {
-        factory->shutdown();
+        factory_->shutdown();
     }
 
     SW_LOOP_N(worker_num) {
@@ -1111,8 +1173,8 @@ void Server::destroy() {
     port_gs_list = nullptr;
     workers = nullptr;
 
-    delete factory;
-    factory = nullptr;
+    delete factory_;
+    factory_ = nullptr;
 
     SwooleG.server = nullptr;
 }
@@ -1277,7 +1339,7 @@ bool Server::send(SessionId session_id, const void *data, uint32_t length) const
     _send.info.type = SW_SERVER_EVENT_SEND_DATA;
     _send.data = (char *) data;
     _send.info.len = length;
-    if (factory->finish(&_send)) {
+    if (factory_->finish(&_send)) {
         sw_atomic_fetch_add(&gs->response_count, 1);
         sw_atomic_fetch_add(&gs->total_send_bytes, length);
         ListenPort *port = get_port_by_session_id(session_id);
@@ -1293,7 +1355,7 @@ bool Server::send(SessionId session_id, const void *data, uint32_t length) const
     return false;
 }
 
-bool Server::has_kernel_nobufs_error(SessionId session_id) {
+bool Server::has_kernel_nobufs_error(SessionId session_id) const {
     auto conn = get_connection(session_id);
     if (!conn || !conn->socket) {
         return false;
@@ -1328,7 +1390,7 @@ int Server::schedule_worker(int fd, SendData *data) {
         Connection *conn = get_connection(fd);
         Address *addr;
         if (conn == nullptr) {
-            DgramPacket *packet = (DgramPacket *) data->data;
+            auto *packet = (DgramPacket *) data->data;
             addr = &packet->socket_addr;
         } else {
             addr = &conn->info;
@@ -1495,16 +1557,12 @@ int Server::send_to_connection(const SendData *_send) const {
     if (_send->info.type == SW_SERVER_EVENT_CLOSE) {
         _socket->out_buffer->alloc(BufferChunk::TYPE_CLOSE, 0);
         conn->close_queued = 1;
-    }
-    // sendfile to client
-    else if (_send->info.type == SW_SERVER_EVENT_SEND_FILE) {
+    } else if (_send->info.type == SW_SERVER_EVENT_SEND_FILE) {
         auto *task = (SendfileTask *) _send_data;
         if (conn->socket->sendfile_async(task->filename, task->offset, task->length) < 0) {
             return false;
         }
-    }
-    // send data
-    else {
+    } else {
         // connection is closed
         if (conn->peer_closed) {
             swoole_error_log(SW_LOG_NOTICE, SW_ERROR_SESSION_CLOSED_BY_CLIENT, "socket#%d is closed by client", fd);
@@ -1535,7 +1593,7 @@ int Server::send_to_connection(const SendData *_send) const {
 
     if (port->max_idle_time > 0 && _socket->send_timer == nullptr) {
         const auto timeout_callback = get_timeout_callback(port, reactor, conn);
-        _socket->read_timeout = port->max_idle_time;
+        _socket->write_timeout = port->max_idle_time;
         _socket->last_sent_time = time<std::chrono::milliseconds>(true);
         _socket->send_timer = swoole_timer_add(sec2msec(port->max_idle_time), true, timeout_callback);
         swoole_trace_log(SW_TRACE_SERVER,
@@ -1560,7 +1618,7 @@ bool Server::notify(Connection *conn, ServerEventType event) const {
     notify_event.reactor_id = conn->reactor_id;
     notify_event.fd = conn->fd;
     notify_event.server_fd = conn->server_fd;
-    return factory->notify(&notify_event);
+    return factory_->notify(&notify_event);
 }
 
 /**
@@ -1621,7 +1679,7 @@ bool Server::sendfile(SessionId session_id, const char *file, uint32_t l_file, o
     send_data.info.len = sizeof(SendfileTask) + l_file + 1;
     send_data.data = _buffer;
 
-    return factory->finish(&send_data);
+    return factory_->finish(&send_data);
 }
 
 /**
@@ -1649,7 +1707,7 @@ void Server::call_hook(HookType type, void *arg) {
  * [Worker]
  */
 bool Server::close(SessionId session_id, bool reset) const {
-    return factory->end(session_id, reset ? (CLOSE_ACTIVELY | CLOSE_RESET) : CLOSE_ACTIVELY);
+    return factory_->end(session_id, reset ? (CLOSE_ACTIVELY | CLOSE_RESET) : CLOSE_ACTIVELY);
 }
 
 bool Server::send_pipe_message(WorkerId worker_id, EventData *msg) {
@@ -1720,11 +1778,12 @@ int Server::add_worker(Worker *worker) {
     }
     user_worker_list.push_back(worker);
     worker->id = user_worker_list.size() - 1;
+    worker->type = SW_USER_WORKER;
     return worker->id;
 }
 
-int Server::add_hook(Server::HookType type, const Callback &func, int push_back) {
-    return swoole::hook_add(hooks, (int) type, func, push_back);
+void Server::add_hook(Server::HookType type, const Callback &func, int push_back) {
+    swoole::hook_add(hooks, (int) type, func, push_back);
 }
 
 bool Server::add_command(const std::string &name, int accepted_process_types, const Command::Handler &func) {
@@ -1827,6 +1886,7 @@ int Server::add_systemd_socket() {
         ptr.release();
         check_port_type(ls);
         ports.push_back(ls);
+        ls->object_id = ports.size();
         count++;
     }
 
@@ -1865,14 +1925,12 @@ ListenPort *Server::add_port(SocketType type, const char *host, int port) {
     ls->port = port;
     ls->host = host;
 
-#ifdef SW_USE_OPENSSL
     if (type & SW_SOCK_SSL) {
         type = static_cast<SocketType>(type & (~SW_SOCK_SSL));
         ls->type = type;
         ls->ssl = 1;
         ls->ssl_context_init();
     }
-#endif
 
     if (ls->create_socket() < 0) {
         swoole_set_last_error(errno);
@@ -1882,6 +1940,7 @@ ListenPort *Server::add_port(SocketType type, const char *host, int port) {
     check_port_type(ls);
     ptr.release();
     ports.push_back(ls);
+    ls->object_id = ports.size();
     return ls;
 }
 
@@ -1929,6 +1988,108 @@ void Server::foreach_connection(const std::function<void(Connection *)> &callbac
     }
 }
 
+std::vector<SessionId> Server::heartbeat(bool close_connection) const {
+    std::vector<SessionId> expired_sessions;
+    double now = microtime();
+
+    foreach_connection([this, now, close_connection, &expired_sessions](Connection *conn) {
+        SessionId session_id = conn->session_id;
+        if (session_id <= 0) {
+            return;
+        }
+        swoole_trace("heartbeat check fd=%d", conn->fd);
+        if (is_healthy_connection(now, conn)) {
+            return;
+        }
+        if (close_connection) {
+            conn->close_force = 1;
+            close(session_id, false);
+        }
+        expired_sessions.push_back(session_id);
+    });
+
+    return expired_sessions;
+}
+
+bool Server::get_client_info(SessionId session_id, ClientInfoSnapshot &snapshot) const {
+    Connection *conn = get_connection_verify(session_id);
+    if (!conn) {
+        return false;
+    }
+
+    snapshot.session_id = session_id;
+    snapshot.server_fd = conn->server_fd;
+    snapshot.socket_fd = conn->fd;
+    snapshot.socket_type = conn->socket_type;
+    snapshot.reactor_id = conn->reactor_id;
+    snapshot.worker_id = conn->worker_id;
+    snapshot.uid = conn->uid;
+    snapshot.websocket_status = conn->websocket_status;
+    snapshot.close_errno = conn->close_errno;
+    snapshot.recv_queued_bytes = conn->recv_queued_bytes;
+    snapshot.send_queued_bytes = conn->send_queued_bytes;
+    snapshot.connect_time = conn->connect_time;
+    snapshot.last_recv_time = conn->last_recv_time;
+    snapshot.last_send_time = conn->last_send_time;
+    snapshot.last_dispatch_time = conn->last_dispatch_time;
+    snapshot.remote_port = conn->info.get_port();
+    snapshot.remote_ip = conn->info.get_addr();
+
+    if (conn->ssl_client_cert && conn->ssl_client_cert_pid == swoole_get_worker_pid()) {
+        snapshot.ssl_client_cert = std::string(conn->ssl_client_cert->str, conn->ssl_client_cert->length);
+        snapshot.has_ssl_client_cert = true;
+    } else {
+        snapshot.ssl_client_cert.clear();
+        snapshot.has_ssl_client_cert = false;
+    }
+
+    Connection *server_socket = get_connection(conn->server_fd);
+    if (server_socket) {
+        snapshot.server_port = server_socket->info.get_port();
+        snapshot.has_server_port = true;
+    } else {
+        snapshot.server_port = 0;
+        snapshot.has_server_port = false;
+    }
+
+    return true;
+}
+
+bool Server::get_client_list(SessionId start_session_id, int find_count, std::vector<SessionId> &sessions) const {
+    sessions.clear();
+    sessions.reserve(find_count > 0 ? find_count : 0);
+
+    int serv_max_fd = get_maxfd();
+    int start_fd;
+
+    if (start_session_id == 0) {
+        start_fd = get_minfd();
+    } else {
+        Connection *conn = get_connection_verify(start_session_id);
+        if (!conn) {
+            return false;
+        }
+        start_fd = conn->fd;
+    }
+
+    if (start_fd >= serv_max_fd) {
+        return true;
+    }
+
+    for (int fd = start_fd + 1; fd <= serv_max_fd; fd++) {
+        Connection *conn = get_connection_for_iterator(fd);
+        if (conn && conn->session_id > 0) {
+            sessions.push_back(conn->session_id);
+            find_count--;
+        }
+        if (find_count <= 0) {
+            break;
+        }
+    }
+
+    return true;
+}
+
 void Server::abort_connection(Reactor *reactor, const ListenPort *ls, Socket *_socket) const {
     sw_atomic_fetch_add(&gs->abort_count, 1);
     sw_atomic_fetch_add(&ls->gs->abort_count, 1);
@@ -1967,6 +2128,79 @@ void Server::abort_worker(Worker *worker) const {
     }
 }
 
+bool Server::init_network_interface_addr_map() {
+    struct ifaddrs *ifaddr = nullptr;
+    if (getifaddrs(&ifaddr) != 0) {
+        swoole_sys_warning("getifaddrs() failed");
+        return false;
+    }
+
+    uint16_t index = 1;
+    for (struct ifaddrs *ifa = ifaddr; ifa != nullptr; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || !(ifa->ifa_flags & IFF_UP)) {
+            continue;
+        }
+        network::Address na{};
+        if (ifa->ifa_addr->sa_family == AF_INET) {
+            struct sockaddr_in *sin = (struct sockaddr_in *) ifa->ifa_addr;
+            na.addr.inet_v4.sin_family = AF_INET;
+            na.addr.inet_v4.sin_addr = sin->sin_addr;
+            na.type = SW_SOCK_TCP;
+            local_addr_v4_map.emplace(index++, na);
+        } else if (ifa->ifa_addr->sa_family == AF_INET6) {
+            struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *) ifa->ifa_addr;
+            na.addr.inet_v6.sin6_family = AF_INET6;
+            na.addr.inet_v6.sin6_addr = sin6->sin6_addr;
+            na.type = SW_SOCK_TCP6;
+            local_addr_v6_map.emplace(index++, na);
+        }
+    }
+
+    freeifaddrs(ifaddr);
+    return true;
+}
+
+uint16_t Server::get_local_addr_index(network::Address *addr) {
+    if (addr->type == SW_SOCK_TCP) {
+        for (auto kv : local_addr_v4_map) {
+            if (memcmp(addr->addr_v4(), kv.second.addr_v4(), sizeof(*addr->addr_v4())) == 0) {
+                return kv.first;
+            }
+        }
+    } else {
+        for (auto kv : local_addr_v6_map) {
+            if (memcmp(addr->addr_v6(), kv.second.addr_v6(), sizeof(*addr->addr_v6())) == 0) {
+                return kv.first;
+            }
+        }
+    }
+    return 0;
+}
+
+const char *Server::get_local_addr(Connection *conn) {
+    if (conn->socket_type == SW_SOCK_TCP) {
+        auto iter = local_addr_v4_map.find(conn->local_addr_index);
+        if (iter != local_addr_v4_map.end()) {
+            return iter->second.get_addr();
+        } else {
+            return "127.0.0.1";
+        }
+    } else if (conn->socket_type == SW_SOCK_TCP6) {
+        auto iter = local_addr_v6_map.find(conn->local_addr_index);
+        if (iter != local_addr_v6_map.end()) {
+            return iter->second.get_addr();
+        } else {
+            return "::1";
+        }
+    } else {
+        return get_port_by_server_fd(conn->server_fd)->host.c_str();
+    }
+}
+
+const char *Server::get_remote_addr(Connection *conn) {
+    return conn->info.get_addr();
+}
+
 /**
  * new connection
  */
@@ -1975,7 +2209,7 @@ Connection *Server::add_connection(const ListenPort *ls, Socket *_socket, int se
 
     Connection *connection = &(connection_list[fd]);
     ReactorId reactor_id = is_base_mode() ? swoole_get_worker_id() : fd % reactor_num;
-    *connection = {};
+    sw_memset_zero(connection, offsetof(Connection, closed));
 
     sw_spinlock(&gs->spinlock);
     SessionId session_id = gs->session_round;
@@ -2031,16 +2265,19 @@ _find_available_slot:
     connection->server_fd = server_fd;
     connection->last_recv_time = connection->connect_time = microtime();
     connection->active = 1;
+    connection->closed = 0;
     connection->worker_id = -1;
     connection->socket_type = ls->type;
     connection->socket = _socket;
-#ifdef SW_USE_OPENSSL
     connection->ssl = _socket->ssl != nullptr;
-#endif
 
     memcpy(&connection->info.addr, &_socket->info.addr, _socket->info.len);
     connection->info.len = _socket->info.len;
     connection->info.type = connection->socket_type;
+
+    connection->socket->get_name();
+    connection->local_port = connection->socket->info.get_port();
+    connection->local_addr_index = get_local_addr_index(&connection->socket->info);
 
     if (!ls->ssl) {
         _socket->direct_send = 1;

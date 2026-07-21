@@ -131,6 +131,10 @@ TEST(http2, get_type_color) {
     }
 }
 
+TEST(http2, get_flag_string_empty) {
+    ASSERT_EQ(http2::get_flag_string(0), "none");
+}
+
 struct Http2Session {
     SessionId fd;
     nghttp2_session *session;
@@ -416,7 +420,7 @@ static void test_ssl_http2(Server::Mode mode) {
     serv.worker_num = 1;
     swoole_set_log_level(SW_LOG_INFO);
 
-    Mutex *lock = new Mutex(Mutex::PROCESS_SHARED);
+    Mutex *lock = new Mutex(true);
     lock->lock();
 
     const int server_port = __LINE__ + TEST_PORT;

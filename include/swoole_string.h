@@ -27,15 +27,8 @@
 #define SW_STRINGCVL(s) s->str + s->offset, s->length - s->offset
 // append value
 #define SW_STRINGAVL(s) s->str + s->length, s->size - s->length
-/**
- * This function does not automatically expand memory;
- * ensure that the value to be written is less than the actual remaining capacity (size-length).
- * If the size of the value cannot be determined, should use the String::format() function.
- */
-#define SW_STRING_FORMAT(s, format, ...) s->length += sw_snprintf(SW_STRINGAVL(s), format, ##__VA_ARGS__)
 
 namespace swoole {
-
 typedef std::function<bool(const char *, size_t)> StringExplodeHandler;
 
 class String {
@@ -83,7 +76,7 @@ class String {
 
     ~String() {
         if (allocator && str) {
-            allocator->free(str);
+            (allocator->free)(str);
         }
     }
 
@@ -147,8 +140,8 @@ class String {
         return memcmp(str, data.c_str(), length) == 0;
     }
 
-    bool grow(size_t incr_value);
-    String substr(size_t offset, size_t len);
+    void grow(size_t incr_value);
+    String substr(size_t offset, size_t len) const;
 
     bool empty() const {
         return str == nullptr || length == 0;
@@ -159,43 +152,43 @@ class String {
         offset = 0;
     }
 
-    bool extend() {
-        return extend(size * 2);
+    void extend() {
+        extend(size * 2);
     }
 
-    bool extend(size_t new_size) {
+    void extend(size_t new_size) {
         assert(new_size > size);
-        return reserve(new_size);
+        reserve(new_size);
     }
 
-    bool extend_align(size_t _new_size) {
+    void extend_align(size_t _new_size) {
         size_t align_size = SW_MEM_ALIGNED_SIZE(size * 2);
         while (align_size < _new_size) {
             align_size *= 2;
         }
-        return reserve(align_size);
+        reserve(align_size);
     }
 
-    bool reserve(size_t new_size);
+    void reserve(size_t new_size);
     /**
      * Transfer ownership of the string content pointer to the caller, who will capture this memory.
      * The caller must manage and free this memory; it will not free when the string is destructed.
      */
     char *release();
-    bool repeat(const char *data, size_t len, size_t n);
-    int append(const char *append_str, size_t length);
+    void repeat(const char *data, size_t len, size_t n);
+    void append(const char *append_str, size_t length);
 
-    int append(const std::string &append_str) {
-        return append(append_str.c_str(), append_str.length());
+    void append(const std::string &append_str) {
+        append(append_str.c_str(), append_str.length());
     }
 
-    int append(char c) {
-        return append(&c, sizeof(c));
+    void append(const char c) {
+        append(&c, sizeof(c));
     }
 
-    int append(int value);
-    int append(const String &append_str);
-    int append_random_bytes(size_t length, bool base64 = false);
+    void append(int value);
+    void append(const String &append_str);
+    bool append_random_bytes(size_t length, bool base64 = false);
 
     void write(off_t _offset, const String &write_str);
     void write(off_t _offset, const char *write_str, size_t _length);
@@ -208,7 +201,7 @@ class String {
     }
 
     ssize_t split(const char *delimiter, size_t delimiter_length, const StringExplodeHandler &handler);
-    void print(bool print_value = true);
+    void print(bool print_value = true) const;
 
     enum FormatFlag {
         FORMAT_APPEND = 1 << 0,
@@ -235,14 +228,14 @@ class String {
 
         size_t n;
         if (flags & FORMAT_APPEND) {
-            if (_size > size - length && !reserve(new_size)) {
-                return 0;
+            if (_size > size - length) {
+                reserve(new_size);
             }
             n = sw_snprintf(str + length, size - length, format, args...);
             length += n;
         } else {
-            if (_size > size && !reserve(new_size)) {
-                return 0;
+            if (_size > size) {
+                reserve(new_size);
             }
             n = sw_snprintf(str, size, format, args...);
             length = n;
@@ -251,9 +244,15 @@ class String {
         return n;
     }
 
+    // This function replaces the entire string instead of appending content.
     template <typename... Args>
     size_t format(const char *format, Args... args) {
         return format_impl(0, format, args...);
+    }
+
+    template <typename... Args>
+    size_t append_format(const char *format, Args... args) {
+        return format_impl(FORMAT_APPEND, format, args...);
     }
 
     char *pop(size_t init_size);

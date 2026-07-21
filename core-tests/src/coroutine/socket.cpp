@@ -32,6 +32,7 @@ using swoole::coroutine::System;
 using swoole::network::Address;
 using swoole::network::IOVector;
 using swoole::test::coroutine;
+using swoole::test::create_socket_pair;
 using swoole::test::Process;
 using swoole::test::Server;
 
@@ -289,11 +290,6 @@ TEST(coroutine_socket, accept) {
                         sock.close();
                     }});
 }
-
-#define CRLF "\r\n"
-#define EOF_PACKET "hello world" CRLF
-#define EOF_PACKET_2 "php&swoole, java&golang" CRLF
-#define RECV_TIMEOUT 10.0
 
 static void socket_set_eof_protocol(Socket &sock) {
     memcpy(sock.protocol.package_eof, SW_STRL(CRLF));
@@ -1094,7 +1090,7 @@ TEST(coroutine_socket, sendfile) {
     });
 }
 
-void test_sendto_recvfrom(enum swSocketType sock_type) {
+static void test_sendto_recvfrom(enum swSocketType sock_type) {
     coroutine::run([&](void *arg) {
         std::string server_text = "hello world!!!";
         size_t server_length = server_text.length();
@@ -1247,7 +1243,6 @@ TEST(coroutine_socket, https_get_with_http_proxy) {
     });
 }
 
-#ifdef SW_USE_OPENSSL
 TEST(coroutine_socket, ssl) {
     coroutine::run([&](void *arg) {
         Socket sock(SW_SOCK_TCP);
@@ -1309,7 +1304,6 @@ TEST(coroutine_socket, ssl_accept) {
 
     coroutine::run({svr, cli});
 }
-#endif
 
 TEST(coroutine_socket, peek) {
     coroutine::run([&](void *arg) {
@@ -1341,7 +1335,7 @@ TEST(coroutine_socket, sendmsg_and_recvmsg) {
         socketpair(AF_UNIX, SOCK_STREAM, 0, pairs);
 
         std::string text = "Hello World";
-        size_t length = text.length();
+        const size_t length = text.length();
 
         Coroutine::create([&](void *) {
             Socket sock(pairs[0], SW_SOCK_UNIX_STREAM);
@@ -1387,7 +1381,7 @@ TEST(coroutine_socket, sendmsg_and_recvmsg) {
     });
 }
 
-std::pair<std::shared_ptr<Socket>, std::shared_ptr<Socket> > create_socket_pair() {
+std::pair<std::shared_ptr<Socket>, std::shared_ptr<Socket> > swoole::test::create_socket_pair() {
     int pairs[2];
     socketpair(AF_UNIX, SOCK_STREAM, 0, pairs);
 
@@ -1563,4 +1557,14 @@ TEST(coroutine_socket, set_error) {
 
     ASSERT_EQ(sock.errCode, 1000);
     ASSERT_STREQ(sock.errMsg, TEST_STR);
+}
+
+TEST(coroutine_socket, reinit) {
+    coroutine::run([](void *arg) {
+        Socket sock(SW_SOCK_TCP6);
+        ASSERT_EQ(sock.get_sock_domain(), AF_INET6);
+        proxy_set_socks5_proxy(sock, TEST_SOCKS5_PROXY_PORT, true);
+        sock.connect("::1", 80);
+        ASSERT_EQ(sock.get_sock_domain(), AF_INET);
+    });
 }

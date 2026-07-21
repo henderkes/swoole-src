@@ -17,7 +17,6 @@
 
 #pragma once
 
-#include "swoole.h"
 #include "swoole_socket.h"
 
 enum swPipe_close_which {
@@ -38,12 +37,12 @@ class SocketPair {
      * master : socks[1], for write operation
      * worker : socks[0], for read operation
      */
-    int socks[2]{};
+    swSocketFd socks[2]{};
 
     network::Socket *master_socket = nullptr;
     network::Socket *worker_socket = nullptr;
 
-    bool init_socket(int master_fd, int worker_fd);
+    void init_socket(swSocketFd master_fd, swSocketFd worker_fd);
 
   public:
     explicit SocketPair(bool _blocking) {
@@ -52,9 +51,9 @@ class SocketPair {
     }
     ~SocketPair();
 
-    ssize_t read(void *_buf, size_t length);
-    ssize_t write(const void *_buf, size_t length);
-    void clean();
+    ssize_t read(void *_buf, size_t length) const;
+    ssize_t write(const void *_buf, size_t length) const;
+    void clean() const;
     bool close(int which = 0);
 
     network::Socket *get_socket(bool _master) const {
@@ -65,13 +64,15 @@ class SocketPair {
         return master_socket != nullptr && worker_socket != nullptr;
     }
 
+    // Contract: only call after ready() is true; constructors leave sockets null when OS setup fails.
     void set_timeout(double _timeout) {
         timeout = _timeout;
         master_socket->set_timeout(timeout);
         worker_socket->set_timeout(timeout);
     }
 
-    void set_blocking(bool blocking) const;
+    // Contract: only call after ready() is true; constructors leave sockets null when OS setup fails.
+    void set_blocking(bool _blocking);
 };
 
 class Pipe : public SocketPair {
@@ -79,6 +80,7 @@ class Pipe : public SocketPair {
     explicit Pipe(bool blocking);
 };
 
+#ifndef _WIN32
 class UnixSocket : public SocketPair {
     int protocol_;
 
@@ -86,5 +88,6 @@ class UnixSocket : public SocketPair {
     UnixSocket(bool blocking, int _protocol);
     bool set_buffer_size(size_t _size) const;
 };
+#endif
 
 }  // namespace swoole

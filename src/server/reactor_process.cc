@@ -60,7 +60,10 @@ int Server::start_reactor_processes() {
     pool->max_wait_time = max_wait_time;
     pool->use_msgqueue = 0;
     pool->main_loop = reactor_process_main_loop;
-    pool->onWorkerNotFound = wait_other_worker;
+    pool->onWorkerNotFound = [](ProcessPool *pool, const ExitStatus &exit_status) -> int {
+        auto serv = static_cast<Server *>(pool->ptr);
+        return serv->restart_worker_process(exit_status);
+    };
     memcpy(workers, pool->workers, sizeof(*workers) * worker_num);
     pool->workers = workers;
 
@@ -91,7 +94,7 @@ int Server::start_reactor_processes() {
 static int ReactorProcess_onPipeRead(Reactor *reactor, Event *event) {
     SendData _send;
     auto *serv = static_cast<Server *>(reactor->ptr);
-    auto *factory = serv->factory;
+    auto *factory = serv->factory_;
     auto *pipe_buffer = serv->message_bus.get_buffer();
     auto *worker = serv->get_worker(reactor->id);
 
@@ -325,12 +328,10 @@ static void ReactorProcess_onTimeout(Timer *timer, TimerNode *tnode) {
         if (serv->is_healthy_connection(now, conn)) {
             return;
         }
-#ifdef SW_USE_OPENSSL
         if (conn->socket->ssl && conn->socket->ssl_state != SW_SSL_STATE_READY) {
             Server::close_connection(reactor, conn->socket);
             return;
         }
-#endif
         if (serv->disable_notify || conn->close_force) {
             Server::close_connection(reactor, conn->socket);
             return;

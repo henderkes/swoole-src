@@ -47,7 +47,7 @@ static PHP_METHOD(swoole_redis_server, format);
 SW_EXTERN_C_END
 
 // clang-format off
-const zend_function_entry swoole_redis_server_methods[] =
+static constexpr zend_function_entry swoole_redis_server_methods[] =
 {
     PHP_ME(swoole_redis_server, setHandler, arginfo_class_Swoole_Redis_Server_setHandler, ZEND_ACC_PUBLIC)
     PHP_ME(swoole_redis_server, getHandler, arginfo_class_Swoole_Redis_Server_getHandler, ZEND_ACC_PUBLIC)
@@ -58,7 +58,7 @@ const zend_function_entry swoole_redis_server_methods[] =
 
 void php_swoole_redis_server_minit(int module_number) {
     SW_INIT_CLASS_ENTRY_EX(
-        swoole_redis_server, "Swoole\\Redis\\Server", nullptr, swoole_redis_server_methods, swoole_server);
+        swoole_redis_server, R"(Swoole\Redis\Server)", nullptr, swoole_redis_server_methods, swoole_server);
     SW_SET_CLASS_NOT_SERIALIZABLE(swoole_redis_server);
     SW_SET_CLASS_CLONEABLE(swoole_redis_server, sw_zend_class_clone_deny);
     SW_SET_CLASS_UNSET_PROPERTY_HANDLER(swoole_redis_server, sw_zend_class_unset_property_deny);
@@ -73,17 +73,17 @@ void php_swoole_redis_server_minit(int module_number) {
 }
 
 void php_swoole_redis_server_rshutdown() {
-    for (auto i = redis_handlers.begin(); i != redis_handlers.end(); i++) {
-        sw_callable_free(i->second);
+    for (const auto &redis_handler : redis_handlers) {
+        sw_callable_free(redis_handler.second);
     }
     redis_handlers.clear();
 }
 
 int php_swoole_redis_server_onReceive(Server *serv, RecvData *req) {
-    int fd = req->info.fd;
+    auto fd = req->info.fd;
     Connection *conn = serv->get_connection_by_session_id(fd);
     if (!conn) {
-        swoole_warning("connection[%d] is closed", fd);
+        swoole_warning("connection[%ld] is closed", fd);
         return SW_ERR;
     }
 
@@ -212,9 +212,9 @@ static PHP_METHOD(swoole_redis_server, setHandler) {
         RETURN_FALSE;
     }
 
-    auto fci_cache = sw_callable_create(zcallback);
-    if (!fci_cache) {
-        return;
+    auto callback = sw_callable_create(zcallback);
+    if (!callback) {
+        RETURN_FALSE;
     }
 
     char _command[SW_REDIS_MAX_COMMAND_SIZE];
@@ -233,7 +233,7 @@ static PHP_METHOD(swoole_redis_server, setHandler) {
         sw_callable_free(i->second);
     }
 
-    redis_handlers[key] = fci_cache;
+    redis_handlers[key] = callback;
 
     RETURN_TRUE;
 }
@@ -290,15 +290,15 @@ static bool redis_response_format(String *buf, zend_long type, zval *value) {
         const char *default_message = type == Redis::REPLY_ERROR ? "ERR" : "OK";
         if (value) {
             zend::String str_value(value);
-            SW_STRING_FORMAT(buf, "%c%.*s\r\n", flag, (int) str_value.len(), str_value.val());
+            buf->append_format("%c%.*s\r\n", flag, (int) str_value.len(), str_value.val());
         } else {
-            SW_STRING_FORMAT(buf, "%c%s\r\n", flag, default_message);
+            buf->append_format("%c%s\r\n", flag, default_message);
         }
     } else if (type == Redis::REPLY_INT) {
         if (!value) {
             goto _no_value;
         }
-        SW_STRING_FORMAT(buf, ":" ZEND_LONG_FMT "\r\n", zval_get_long(value));
+        buf->append_format(":" ZEND_LONG_FMT "\r\n", zval_get_long(value));
     } else if (type == Redis::REPLY_STRING) {
         if (!value) {
         _no_value:
@@ -314,7 +314,7 @@ static bool redis_response_format(String *buf, zend_long type, zval *value) {
         } else if (sw_unlikely(str_value.len() == 0)) {
             buf->append("$0\r\n\r\n");
         } else {
-            SW_STRING_FORMAT(buf, "$%zu\r\n", str_value.len());
+            buf->append_format("$%zu\r\n", str_value.len());
             buf->append(str_value.val(), str_value.len());
             buf->append(SW_CRLF, SW_CRLF_LEN);
         }
@@ -326,7 +326,7 @@ static bool redis_response_format(String *buf, zend_long type, zval *value) {
             zend_throw_exception(
                 swoole_exception_ce, "the second parameter should be an array", SW_ERROR_INVALID_PARAMS);
         }
-        SW_STRING_FORMAT(buf, "*%d\r\n", zend_hash_num_elements(Z_ARRVAL_P(value)));
+        buf->append_format("*%d\r\n", zend_hash_num_elements(Z_ARRVAL_P(value)));
 
         zval *item;
         ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(value), item) {
@@ -341,17 +341,17 @@ static bool redis_response_format(String *buf, zend_long type, zval *value) {
             zend_throw_exception(
                 swoole_exception_ce, "the second parameter should be an array", SW_ERROR_INVALID_PARAMS);
         }
-        SW_STRING_FORMAT(buf, "*%d\r\n", 2 * zend_hash_num_elements(Z_ARRVAL_P(value)));
+        buf->append_format("*%d\r\n", 2 * zend_hash_num_elements(Z_ARRVAL_P(value)));
 
         zend_string *key;
         zend_ulong num_key;
         zval *item;
         ZEND_HASH_FOREACH_KEY_VAL(Z_ARRVAL_P(value), num_key, key, item) {
             if (key) {
-                SW_STRING_FORMAT(buf, "$%zu\r\n%.*s\r\n", ZSTR_LEN(key), (int) ZSTR_LEN(key), ZSTR_VAL(key));
+                buf->append_format("$%zu\r\n%.*s\r\n", ZSTR_LEN(key), (int) ZSTR_LEN(key), ZSTR_VAL(key));
             } else {
                 std::string _key = std::to_string(num_key);
-                SW_STRING_FORMAT(buf, "$%zu\r\n%.*s\r\n", _key.length(), (int) _key.length(), _key.c_str());
+                buf->append_format("$%zu\r\n%.*s\r\n", _key.length(), (int) _key.length(), _key.c_str());
             }
             redis_response_format_array_item(buf, item);
         }

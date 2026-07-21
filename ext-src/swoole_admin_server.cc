@@ -59,6 +59,7 @@ static std::string handle_get_all_unix_sockets(Server *_server, const std::strin
 
     json sockets = json::array();
 
+#ifndef _WIN32
     SW_LOOP_N(worker_num) {
         auto master_socket = workers[i].pipe_object->get_socket(true);
         json master_socket_info = json::object({
@@ -80,6 +81,7 @@ static std::string handle_get_all_unix_sockets(Server *_server, const std::strin
         });
         sockets.push_back(worker_socket_info);
     }
+#endif
 
     json return_value{
         {"data", sockets},
@@ -111,8 +113,8 @@ static std::string handle_get_all_sockets(Server *, const std::string &msg) {
                 if (socket->get_option(SOL_SOCKET, SO_DOMAIN, &domain) < 0) {
                     return;
                 }
-                int type;
-                if (socket->get_option(SOL_SOCKET, SO_TYPE, &type) < 0) {
+                int _type;
+                if (socket->get_option(SOL_SOCKET, SO_TYPE, &_type) < 0) {
                     return;
                 }
                 socket->get_name();
@@ -221,7 +223,7 @@ static std::string handle_get_socket_info(Server *serv, const std::string &msg) 
     };
 #else
     std::string _fd = _result["fd"];
-    int fd = std::atoi(_fd.c_str());
+    int fd = sw_atoi(_fd.c_str());
     json return_value{
         {"data", get_socket_info(fd)},
         {"code", 0},
@@ -326,7 +328,7 @@ static std::string handle_get_connection_info(Server *serv, const std::string &m
     }
 
     std::string _session_id = _result["session_id"];
-    int session_id = std::atoi(_session_id.c_str());
+    int session_id = sw_atoi(_session_id.c_str());
     Connection *conn = serv->get_connection_verify(session_id);
     if (!conn) {
         json return_value{

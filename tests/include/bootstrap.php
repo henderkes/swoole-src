@@ -7,7 +7,7 @@
  * @license  https://github.com/swoole/library/blob/master/LICENSE
  */
 
-require_once __DIR__ . '/config.php'; // (`once` because it may required in skip when we run phpt)
+require_once __DIR__ . '/config.php'; // (`once` because it may be required in skip when we run phpt)
 require  __DIR__ . '/../../tools/bootstrap.php';
 
 // PHP settings
@@ -19,10 +19,17 @@ assert_options(ASSERT_BAIL, 0);
 
 // Swoole settings
 swoole_async_set([
-    'socket_dontwait' => 1,
     'disable_dns_cache' => true,
     'dns_lookup_random' => true,
 ]);
+
+// Run default remote object server
+if (!is_win()) {
+    swoole_library_set_option('default_remote_object_server_worker_num', 2);
+    swoole_library_set_option('default_remote_object_server_dir', __DIR__ . '/tmp');
+    swoole_init_default_remote_object_server();
+}
+
 Co::set([
     'socket_timeout' => 5
 ]);
@@ -52,8 +59,10 @@ if ($traceFlags) {
 // Components
 require __DIR__ . '/lib/vendor/autoload.php';
 
-class_alias(SwooleTest\ProcessManager::class, ProcessManager::class);
-class_alias(SwooleTest\ServerManager::class, ServerManager::class);
+if (!is_win()) {
+    class_alias(SwooleTest\ProcessManager::class, ProcessManager::class);
+    class_alias(SwooleTest\ServerManager::class, ServerManager::class);
+}
 class_alias(SwooleTest\RandStr::class, RandStr::class);
 class_alias(SwooleTest\TcpStat::class, TcpStat::class);
 

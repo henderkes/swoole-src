@@ -62,9 +62,11 @@ static void client_set_zsocket(const zval *zobject, zval *zsocket) {
 
 static void client_free_object(zend_object *object) {
     auto client_obj = php_swoole_client_fetch_object(object);
+#ifndef _WIN32    
     if (client_obj->async) {
         php_swoole_client_async_free_object(client_obj);
     }
+#endif
     zend_object_std_dtor(object);
 }
 
@@ -86,11 +88,9 @@ static PHP_METHOD(swoole_client, recv);
 static PHP_METHOD(swoole_client, send);
 static PHP_METHOD(swoole_client, sendfile);
 static PHP_METHOD(swoole_client, sendto);
-#ifdef SW_USE_OPENSSL
 static PHP_METHOD(swoole_client, enableSSL);
 static PHP_METHOD(swoole_client, getPeerCert);
 static PHP_METHOD(swoole_client, verifyPeerCert);
-#endif
 static PHP_METHOD(swoole_client, isConnected);
 static PHP_METHOD(swoole_client, getsockname);
 static PHP_METHOD(swoole_client, getpeername);
@@ -102,7 +102,7 @@ static PHP_METHOD(swoole_client, getSocket);
 #endif
 SW_EXTERN_C_END
 
-static uint32_t client_poll_add(zval *sock_array, uint32_t index, pollfd *fds, int maxevents, int event);
+static uint32_t client_poll_add(const zval *sock_array, uint32_t index, pollfd *fds, int maxevents, int event);
 static int client_poll_wait(zval *sock_array, const pollfd *fds, int maxevents, int n_event, int revent);
 
 Client *php_swoole_client_get_cli_safe(const zval *zobject) {
@@ -141,11 +141,9 @@ static const zend_function_entry swoole_client_methods[] =
     PHP_ME(swoole_client, sendfile,    arginfo_class_Swoole_Client_sendfile,    ZEND_ACC_PUBLIC)
     PHP_ME(swoole_client, sendto,      arginfo_class_Swoole_Client_sendto,      ZEND_ACC_PUBLIC)
     PHP_ME(swoole_client, shutdown,    arginfo_class_Swoole_Client_shutdown,    ZEND_ACC_PUBLIC)
-#ifdef SW_USE_OPENSSL
     PHP_ME(swoole_client, enableSSL,      arginfo_class_Swoole_Client_enableSSL,      ZEND_ACC_PUBLIC)
     PHP_ME(swoole_client, getPeerCert,    arginfo_class_Swoole_Client_getPeerCert,    ZEND_ACC_PUBLIC)
     PHP_ME(swoole_client, verifyPeerCert, arginfo_class_Swoole_Client_verifyPeerCert, ZEND_ACC_PUBLIC)
-#endif
     PHP_ME(swoole_client, isConnected, arginfo_class_Swoole_Client_isConnected, ZEND_ACC_PUBLIC)
     PHP_ME(swoole_client, getsockname, arginfo_class_Swoole_Client_getsockname, ZEND_ACC_PUBLIC)
     PHP_ME(swoole_client, getpeername, arginfo_class_Swoole_Client_getpeername, ZEND_ACC_PUBLIC)
@@ -182,9 +180,12 @@ void php_swoole_client_minit(int module_number) {
     zend_declare_class_constant_long(swoole_client_ce, ZEND_STRL("SHUT_RDWR"), SHUT_RDWR);
     zend_declare_class_constant_long(swoole_client_ce, ZEND_STRL("SHUT_RD"), SHUT_RD);
     zend_declare_class_constant_long(swoole_client_ce, ZEND_STRL("SHUT_WR"), SHUT_WR);
+
+    zend::add_constant("SWOOLE_SYNC", SW_FLAG_SYNC);
+    zend::add_constant("SWOOLE_ASYNC", SW_FLAG_ASYNC);
+    zend::add_constant("SWOOLE_KEEP", SW_FLAG_KEEP);
 }
 
-#ifdef SW_USE_OPENSSL
 void php_swoole_client_check_ssl_setting(const Client *cli, const zval *zset) {
     HashTable *vht = Z_ARRVAL_P(zset);
     zval *ztmp;
@@ -250,7 +251,6 @@ void php_swoole_client_check_ssl_setting(const Client *cli, const zval *zset) {
         return;
     }
 }
-#endif
 
 bool php_swoole_client_check_setting(Client *cli, const zval *zset) {
     zval *ztmp;
@@ -301,7 +301,7 @@ bool php_swoole_client_check_setting(Client *cli, const zval *zset) {
 
         if (cli->protocol.package_length_size == 0) {
             php_swoole_fatal_error(E_ERROR,
-                                   "Unknown package_length_type name '%c', see pack(). Link: http://php.net/pack",
+                                   "Unknown package_length_type name '%c', see pack(). Link: https://php.net/pack",
                                    cli->protocol.package_length_type);
             return false;
         }
@@ -440,11 +440,9 @@ bool php_swoole_client_check_setting(Client *cli, const zval *zset) {
     /**
      * ssl
      */
-#ifdef SW_USE_OPENSSL
     if (cli->open_ssl) {
         php_swoole_client_check_ssl_setting(cli, zset);
     }
-#endif
     return true;
 }
 
@@ -509,7 +507,7 @@ static Client *php_swoole_client_new(zval *zobject, char *host, int host_len, in
     }
 
     long type = Z_LVAL_P(ztype);
-    int socket_type = php_swoole_get_socket_type(type);
+    int socket_type = php_swoole_client_get_type(type);
     if (Socket::is_tcp(static_cast<SocketType>(socket_type)) && !Address::verify_port(port)) {
         php_swoole_fatal_error(E_WARNING, "The port is invalid");
         swoole_set_last_error(SW_ERROR_INVALID_PARAMS);
@@ -548,7 +546,7 @@ static Client *php_swoole_client_new(zval *zobject, char *host, int host_len, in
         }
     } else {
     _create_socket:
-        cli = new Client(php_swoole_get_socket_type(type), false);
+        cli = new Client(php_swoole_client_get_type(type), false);
         if (cli->socket == nullptr) {
             php_swoole_sys_error(E_WARNING, "Client_create() failed");
             zend_update_property_long(Z_OBJCE_P(zobject), SW_Z8_OBJ_P(zobject), ZEND_STRL("errCode"), errno);
@@ -565,11 +563,9 @@ static Client *php_swoole_client_new(zval *zobject, char *host, int host_len, in
         cli->keep = true;
     }
 
-#ifdef SW_USE_OPENSSL
     if (type & SW_SOCK_SSL) {
         cli->enable_ssl_encrypt();
     }
-#endif
 
     return cli;
 }
@@ -590,7 +586,7 @@ static PHP_METHOD(swoole_client, __construct) {
         RETURN_FALSE;
     }
 
-    int client_type = php_swoole_get_socket_type(type);
+    int client_type = php_swoole_client_get_type(type);
     if (client_type < SW_SOCK_TCP || client_type > SW_SOCK_UNIX_DGRAM) {
         const char *space, *class_name = get_active_class_name(&space);
         zend_type_error("%s%s%s() expects parameter %d to be client type, unknown type " ZEND_LONG_FMT " given",
@@ -783,6 +779,14 @@ static PHP_METHOD(swoole_client, sendfile) {
         php_swoole_fatal_error(E_WARNING, "file to send is empty");
         RETURN_FALSE;
     }
+    if (offset < 0) {
+        php_swoole_error(E_WARNING, "parameter $offset[" ZEND_LONG_FMT "] must be greater than or equal to 0", offset);
+        RETURN_FALSE;
+    }
+    if (length < 0) {
+        php_swoole_error(E_WARNING, "parameter $length[" ZEND_LONG_FMT "] must be greater than or equal to 0", length);
+        RETURN_FALSE;
+    }
 
     Client *cli = php_swoole_client_get_cli_safe(ZEND_THIS);
     if (!cli) {
@@ -903,10 +907,7 @@ static PHP_METHOD(swoole_client, recv) {
                         if (new_size > protocol->package_max_length) {
                             new_size = protocol->package_max_length;
                         }
-                        if (!buffer->extend(new_size)) {
-                            buffer->length = 0;
-                            RETURN_FALSE;
-                        }
+                        buffer->extend(new_size);
                     }
                 }
             }
@@ -1118,7 +1119,6 @@ static PHP_METHOD(swoole_client, close) {
     SW_CHECK_RETURN(ret);
 }
 
-#ifdef SW_USE_OPENSSL
 bool php_swoole_client_enable_ssl_encryption(Client *cli, zval *zobject) {
     if (cli->socket->socket_type != SW_SOCK_TCP && cli->socket->socket_type != SW_SOCK_TCP6) {
         php_swoole_fatal_error(E_WARNING, "cannot use enableSSL");
@@ -1190,7 +1190,6 @@ static PHP_METHOD(swoole_client, verifyPeerCert) {
     }
     SW_CHECK_RETURN(cli->ssl_verify(allow_self_signed));
 }
-#endif
 
 static PHP_METHOD(swoole_client, shutdown) {
     Client *cli = php_swoole_client_get_cli_safe(ZEND_THIS);
@@ -1260,7 +1259,7 @@ PHP_FUNCTION(swoole_client_select) {
     RETURN_LONG(retval);
 }
 
-static inline int client_poll_get(const pollfd *fds, int maxevents, int fd) {
+static inline int client_poll_get(const pollfd *fds, int maxevents, swSocketFd fd) {
     for (int i = 0; i < maxevents; i++) {
         if (fds[i].fd == fd) {
             return i;
@@ -1288,7 +1287,7 @@ static int client_poll_wait(zval *sock_array, const pollfd *fds, int maxevents, 
         if (sock < 0) {
             continue;
         }
-        int poll_key = client_poll_get(fds, maxevents, sock);
+        int poll_key = client_poll_get(fds, maxevents, (swSocketFd)sock);
         if (poll_key == -1) {
             php_swoole_fatal_error(E_WARNING, "bad fd[%d]", sock);
             continue;
@@ -1313,7 +1312,7 @@ static int client_poll_wait(zval *sock_array, const pollfd *fds, int maxevents, 
     return num;
 }
 
-static uint32_t client_poll_add(zval *sock_array, uint32_t index, struct pollfd *fds, int maxevents, int event) {
+static uint32_t client_poll_add(const zval *sock_array, uint32_t index, struct pollfd *fds, int maxevents, int event) {
     zval *element = nullptr;
     if (!ZVAL_IS_ARRAY(sock_array)) {
         return 0;
@@ -1330,11 +1329,11 @@ static uint32_t client_poll_add(zval *sock_array, uint32_t index, struct pollfd 
         key = client_poll_get(fds, maxevents, sock);
     }
     if (key < 0) {
-        fds[index].fd = sock;
+        fds[index].fd = (swSocketFd)sock;
         fds[index].events = event;
         index++;
     } else {
-        fds[key].fd = sock;
+        fds[key].fd = (swSocketFd)sock;
         fds[key].events |= event;
     }
     SW_HASHTABLE_FOREACH_END();

@@ -17,7 +17,9 @@
 #include "php_swoole_coroutine_system.h"
 
 #include "ext/standard/file.h"
+#ifndef _WIN32
 #include <sys/file.h>
+#endif
 
 #include <string>
 
@@ -27,8 +29,12 @@ using swoole::PHPCoroutine;
 using swoole::Reactor;
 using swoole::String;
 using swoole::TimerNode;
-using swoole::coroutine::Socket;
 using swoole::coroutine::System;
+
+enum FileOperateFlag {
+    SW_FILE_LOCK = LOCK_EX,
+    SW_FILE_APPEND = PHP_FILE_APPEND,
+};
 
 static zend_class_entry *swoole_coroutine_system_ce;
 
@@ -43,9 +49,11 @@ static const zend_function_entry swoole_coroutine_system_methods[] =
     PHP_ME(swoole_coroutine_system, statvfs,                                 arginfo_class_Swoole_Coroutine_System_statvfs,       ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(swoole_coroutine_system, readFile,                                arginfo_class_Swoole_Coroutine_System_readFile,      ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(swoole_coroutine_system, writeFile,                               arginfo_class_Swoole_Coroutine_System_writeFile,     ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+#ifndef _WIN32
     PHP_ME(swoole_coroutine_system, wait,                                    arginfo_class_Swoole_Coroutine_System_wait,          ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(swoole_coroutine_system, waitPid,                                 arginfo_class_Swoole_Coroutine_System_waitPid,       ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(swoole_coroutine_system, waitSignal,                              arginfo_class_Swoole_Coroutine_System_waitSignal,    ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+#endif
     PHP_ME(swoole_coroutine_system, waitEvent,                               arginfo_class_Swoole_Coroutine_System_waitEvent,     ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_FE_END
 };
@@ -56,6 +64,8 @@ void php_swoole_coroutine_system_minit(int module_number) {
     SW_INIT_CLASS_ENTRY_BASE(
         swoole_coroutine_system, "Swoole\\Coroutine\\System", "Co\\System", swoole_coroutine_system_methods, nullptr);
     SW_SET_CLASS_CREATE(swoole_coroutine_system, sw_zend_create_object_deny);
+
+    zend::add_constant("FILE_LOCK", SW_FILE_LOCK);
 }
 
 PHP_METHOD(swoole_coroutine_system, sleep) {
@@ -73,17 +83,22 @@ PHP_METHOD(swoole_coroutine_system, sleep) {
 }
 
 PHP_METHOD(swoole_coroutine_system, readFile) {
-    char *filename;
+    char *filename = nullptr;
     size_t l_filename;
     zend_long flags = 0;
 
     ZEND_PARSE_PARAMETERS_START(1, 2)
-    Z_PARAM_STRING(filename, l_filename)
+    Z_PARAM_PATH(filename, l_filename)
     Z_PARAM_OPTIONAL
     Z_PARAM_LONG(flags)
     ZEND_PARSE_PARAMETERS_END_EX(RETURN_FALSE);
 
-    auto result = System::read_file(filename, flags & LOCK_EX);
+    if (!filename || !*filename) {
+        zend_value_error("Filename cannot be empty");
+        RETURN_FALSE;
+    }
+
+    auto result = System::read_file(filename, flags & SW_FILE_LOCK);
     if (result == nullptr) {
         RETURN_FALSE;
     } else {
@@ -92,27 +107,32 @@ PHP_METHOD(swoole_coroutine_system, readFile) {
 }
 
 PHP_METHOD(swoole_coroutine_system, writeFile) {
-    char *filename;
+    char *filename = nullptr;
     size_t l_filename;
     char *data;
     size_t l_data;
     zend_long flags = 0;
 
     ZEND_PARSE_PARAMETERS_START(2, 3)
-    Z_PARAM_STRING(filename, l_filename)
+    Z_PARAM_PATH(filename, l_filename)
     Z_PARAM_STRING(data, l_data)
     Z_PARAM_OPTIONAL
     Z_PARAM_LONG(flags)
     ZEND_PARSE_PARAMETERS_END_EX(RETURN_FALSE);
 
-    int _flags = 0;
-    if (flags & PHP_FILE_APPEND) {
+    if (!filename || !*filename) {
+        zend_value_error("Filename cannot be empty");
+        RETURN_FALSE;
+    }
+
+    int _flags = O_CREAT | O_WRONLY | O_NOFOLLOW;
+    if (flags & SW_FILE_APPEND) {
         _flags |= O_APPEND;
     } else {
         _flags |= O_TRUNC;
     }
 
-    ssize_t retval = System::write_file(filename, data, l_data, flags & LOCK_EX, _flags);
+    ssize_t retval = System::write_file(filename, data, l_data, flags & SW_FILE_LOCK, _flags);
     if (retval < 0) {
         RETURN_FALSE;
     } else {
@@ -195,21 +215,28 @@ PHP_METHOD(swoole_coroutine_system, getaddrinfo) {
     }
 
     array_init(return_value);
-    for (auto i = result.begin(); i != result.end(); i++) {
-        add_next_index_stringl(return_value, i->c_str(), i->length());
+    for (auto &i : result) {
+        add_next_index_stringl(return_value, i.c_str(), i.length());
     }
 }
 
 PHP_METHOD(swoole_coroutine_system, statvfs) {
-    char *path;
+    char *path = nullptr;
     size_t l_path;
 
     ZEND_PARSE_PARAMETERS_START(1, 1)
-    Z_PARAM_STRING(path, l_path)
+    Z_PARAM_PATH(path, l_path)
     ZEND_PARSE_PARAMETERS_END_EX(RETURN_FALSE);
 
+    if (!path || !*path) {
+        zend_value_error("Path cannot be empty");
+        RETURN_FALSE;
+    }
+
     struct statvfs _stat;
-    swoole_coroutine_statvfs(path, &_stat);
+    if (swoole_coroutine_statvfs(path, &_stat) < 0) {
+        RETURN_FALSE;
+    }
 
     array_init(return_value);
     add_assoc_long(return_value, "bsize", _stat.f_bsize);
@@ -228,7 +255,7 @@ PHP_METHOD(swoole_coroutine_system, statvfs) {
 PHP_METHOD(swoole_coroutine_system, exec) {
     char *command;
     size_t command_len;
-    zend_bool get_error_stream = 0;
+    zend_bool get_error_stream = false;
 
     ZEND_PARSE_PARAMETERS_START(1, 2)
     Z_PARAM_STRING(command, command_len)
@@ -256,6 +283,7 @@ PHP_METHOD(swoole_coroutine_system, exec) {
     add_assoc_zval(return_value, "output", &zdata);
 }
 
+#ifndef _WIN32
 static void swoole_coroutine_system_wait(INTERNAL_FUNCTION_PARAMETERS, pid_t pid, double timeout) {
     int status;
 
@@ -338,6 +366,8 @@ PHP_METHOD(swoole_coroutine_system, waitSignal) {
 
     RETURN_LONG(signo);
 }
+
+#endif
 
 PHP_METHOD(swoole_coroutine_system, waitEvent) {
     zval *zfd;

@@ -25,16 +25,14 @@ BEGIN_EXTERN_C()
 
 #include "ext/pdo/php_pdo_driver.h"
 
-#if PHP_VERSION_ID >= 80000 && PHP_VERSION_ID < 80100
-#include "thirdparty/php80/pdo_pgsql/php_pdo_pgsql_int.h"
-#elif PHP_VERSION_ID >= 80100 && PHP_VERSION_ID < 80200
-#include "thirdparty/php81/pdo_pgsql/php_pdo_pgsql_int.h"
-#elif PHP_VERSION_ID >= 80200 && PHP_VERSION_ID < 80300
-#include "thirdparty/php81/pdo_pgsql/php_pdo_pgsql_int.h"
+#if PHP_VERSION_ID < 80300
+#include "thirdparty/php82/pdo_pgsql/php_pdo_pgsql_int.h"
 #elif PHP_VERSION_ID >= 80300 && PHP_VERSION_ID < 80400
 #include "thirdparty/php83/pdo_pgsql/php_pdo_pgsql_int.h"
-#else
+#elif PHP_VERSION_ID >= 80400 && PHP_VERSION_ID < 80500
 #include "thirdparty/php84/pdo_pgsql/php_pdo_pgsql_int.h"
+#else
+#include "thirdparty/php85/pdo_pgsql/php_pdo_pgsql_int.h"
 #endif
 
 
@@ -52,6 +50,9 @@ PGresult *swoole_pgsql_exec_prepared(PGconn *conn, const char *stmt_name, int n_
 PGresult *swoole_pgsql_exec(PGconn *conn, const char *query);
 PGresult *swoole_pgsql_exec_params(PGconn *conn, const char *command, int n_params,
     const Oid *param_types, const char *const *param_values, const int *param_lengths, const int *param_formats, int result_format);
+#ifdef HAVE_PQCLOSEPREPARED
+PGresult * swoole_pgsql_close_prepared(PGconn *conn, const char *stmtName);
+#endif
 
 #ifdef SW_USE_PGSQL_HOOK
 #define PQconnectdb  swoole_pgsql_connectdb
@@ -59,6 +60,9 @@ PGresult *swoole_pgsql_exec_params(PGconn *conn, const char *command, int n_para
 #define PQexecPrepared  swoole_pgsql_exec_prepared
 #define PQexec  swoole_pgsql_exec
 #define PQexecParams  swoole_pgsql_exec_params
+#ifdef HAVE_PQCLOSEPREPARED
+#define PQclosePrepared  swoole_pgsql_close_prepared
+#endif
 #endif
 
 END_EXTERN_C()

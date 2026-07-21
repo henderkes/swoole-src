@@ -68,6 +68,45 @@ TEST(socket, connect_sync) {
     sock->free();
 }
 
+TEST(socket, connect_bad_port) {
+    auto *sock = make_socket(SW_SOCK_TCP, SW_FD_STREAM, 0);
+    ASSERT_NE(sock, nullptr);
+
+    ASSERT_EQ(sock->connect(TEST_HOST, 65536), SW_ERR);
+    ASSERT_EQ(swoole_get_last_error(), SW_ERROR_BAD_PORT);
+
+    sock->free();
+}
+
+#ifndef _WIN32
+TEST(socket, recv_sync_waitall_deadline) {
+    int pairs[2];
+    ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, pairs), 0);
+
+    auto *reader = make_socket(pairs[0], SW_FD_STREAM);
+    ASSERT_NE(reader, nullptr);
+    reader->set_timeout(0.35, SW_TIMEOUT_READ);
+
+    thread writer([&]() {
+        const char data[] = {'a', 'b', 'c'};
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        ASSERT_EQ(::send(pairs[1], &data[0], 1, 0), 1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(90));
+        ASSERT_EQ(::send(pairs[1], &data[1], 1, 0), 1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(90));
+        ASSERT_EQ(::send(pairs[1], &data[2], 1, 0), 1);
+        close(pairs[1]);
+    });
+
+    char buf[3];
+    ASSERT_EQ(reader->recv_sync(buf, sizeof(buf), MSG_WAITALL), static_cast<ssize_t>(sizeof(buf)));
+    ASSERT_EQ(memcmp(buf, "abc", sizeof(buf)), 0);
+
+    writer.join();
+    reader->free();
+}
+#endif
+
 TEST(socket, fail) {
     auto *sock = make_socket(SW_SOCK_TCP, SW_FD_STREAM, 0);
     ASSERT_NE(sock, nullptr);
@@ -800,4 +839,54 @@ TEST(socket, catch_error) {
     ASSERT_EQ(fake_sock.catch_write_pipe_error(EAGAIN), SW_WAIT);
 
     ASSERT_EQ(fake_sock.catch_write_error(ENOBUFS), SW_WAIT);
+}
+
+TEST(socket, misc) {
+    auto sock = make_socket(SW_SOCK_TCP, SW_FD_STREAM, 0);
+    ASSERT_TRUE(sock->set_nonblock());
+    ASSERT_EQ(sock->get_out_buffer_length(), 0);
+    ASSERT_TRUE(sock->set_block());
+    ASSERT_GT(sock->get_fd(), 0);
+    ASSERT_EQ(sock->connect(TEST_HTTP_DOMAIN, 80), 0);
+    ASSERT_EQ(sock->get_name(), 0);
+    ASSERT_GT(sock->get_port(), 1024);
+
+    auto fd = sock->get_fd();
+    auto sock_fd = sock->move_fd();
+    ASSERT_EQ(fd, sock_fd);
+    ASSERT_EQ(sock->get_fd(), -1);
+
+    ASSERT_EQ(sock->catch_write_pipe_error(EMSGSIZE), SW_REDUCE_SIZE);
+    ASSERT_FALSE(sock->kernel_nobufs);
+
+    ASSERT_EQ(sock->catch_write_pipe_error(ENOBUFS), SW_REDUCE_SIZE);
+    ASSERT_TRUE(sock->kernel_nobufs);
+
+    ASSERT_EQ(sock->catch_write_error(EAGAIN), sock->catch_write_pipe_error(EAGAIN));
+
+    delete sock;
+
+    ASSERT_TRUE(network::Socket::is_dgram(SW_SOCK_UDP));
+    ASSERT_FALSE(network::Socket::is_dgram(SW_SOCK_TCP6));
+
+    ASSERT_TRUE(network::Socket::is_stream(SW_SOCK_TCP));
+    ASSERT_FALSE(network::Socket::is_stream(SW_SOCK_UDP));
+
+    ASSERT_TRUE(network::Socket::is_inet6(SW_SOCK_UDP6));
+    ASSERT_FALSE(network::Socket::is_inet6(SW_SOCK_UDP));
+
+    int fds[2];
+    ASSERT_EQ(pipe(fds), 0);
+
+    network::Socket sock1{};
+    sock1.fd = fds[1];
+
+    network::Socket sock2{};
+    sock2.fd = fds[0];
+
+    ASSERT_EQ(sock1.write(test_data, strlen(test_data)), strlen(test_data));
+
+    char rbuf[128];
+    ASSERT_EQ(sock2.read(rbuf, sizeof(rbuf)), strlen(test_data));
+    ASSERT_MEMEQ(test_data, rbuf, strlen(test_data));
 }

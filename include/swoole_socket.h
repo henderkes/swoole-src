@@ -17,28 +17,35 @@
 
 #pragma once
 
-#include <sys/socket.h>
-#include <sys/un.h>
-#include <sys/uio.h>
-#include <netinet/in.h>
-#if defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-#include <sys/types.h>
-#endif
-#include <netinet/ip6.h>
-#include <netinet/tcp.h>
-#include <netinet/udp.h>
-#include <arpa/inet.h>
-
-#include <string>
-#include <vector>
-
 #include "swoole.h"
 #include "swoole_ssl.h"
 #include "swoole_buffer.h"
 #include "swoole_file.h"
 
+#include <string>
+#include <vector>
+
+#ifdef _WIN32
+#else
+#include <poll.h>
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/uio.h>
+
+#include <netinet/in.h>
+#include <netinet/ip6.h>
+#include <netinet/tcp.h>
+#include <netinet/udp.h>
+#include <arpa/inet.h>
+#endif
+
 #ifndef SOCK_NONBLOCK
+#ifdef _WIN32
+#define SOCK_NONBLOCK 0
+#else
 #define SOCK_NONBLOCK O_NONBLOCK
+#endif
 #endif
 
 #ifdef __sun
@@ -47,16 +54,7 @@
 #define s6_addr32 _S6_un._S6_u32
 #endif
 
-#ifdef __linux__
-#include <sys/sendfile.h>
-#define swoole_sendfile(out_fd, in_fd, offset, limit) sendfile(out_fd, in_fd, offset, limit)
-#else
 ssize_t swoole_sendfile(int out_fd, int in_fd, off_t *offset, size_t size);
-#endif
-
-enum {
-    SW_BAD_SOCKET = -1,
-};
 
 namespace swoole {
 struct GethostbynameRequest;
@@ -76,7 +74,12 @@ struct SendfileRequest {
     off_t end;
 
   public:
-    SendfileRequest(const char *filename, off_t _offset) : file(filename, O_RDONLY) {
+    SendfileRequest(const char *filename, off_t _offset)
+#ifdef _WIN32
+        : file(filename, _O_RDONLY | _O_BINARY) {
+#else
+        : file(filename, O_RDONLY) {
+#endif
         begin = _offset;
         end = 0;
         corked = 0;
@@ -129,6 +132,14 @@ struct Address {
     const char *get_addr() const;
     bool is_loopback_addr() const;
     bool empty() const;
+
+    in_addr *addr_v4() {
+        return &addr.inet_v4.sin_addr;
+    }
+
+    in6_addr *addr_v6() {
+        return &addr.inet_v6.sin6_addr;
+    }
 
     /**
      * Get the string representation of the address
@@ -197,7 +208,7 @@ struct Socket {
     static double default_write_timeout;
     static uint32_t default_buffer_size;
 
-    int fd;
+    swSocketFd fd;
     FdType fd_type;
     SocketType socket_type;
     int events;
@@ -211,7 +222,6 @@ struct Socket {
     uchar direct_send : 1;
     uchar bound : 1;
     uchar listened : 1;
-#ifdef SW_USE_OPENSSL
     uchar ssl_send_ : 1;
     uchar ssl_want_read : 1;
     uchar ssl_want_write : 1;
@@ -221,7 +231,6 @@ struct Socket {
     uchar ssl_closed_ : 1;
 #ifdef SW_SUPPORT_DTLS
     uchar dtls : 1;
-#endif
 #endif
     uchar close_wait : 1;
     uchar send_wait : 1;
@@ -236,6 +245,7 @@ struct Socket {
      * the caller must explicitly handle this error.
      */
     uchar dont_restart : 1;
+    uchar close_notified : 1;
 
     // memory buffer size [user space]
     uint32_t buffer_size;
@@ -243,10 +253,8 @@ struct Socket {
 
     void *object;
 
-#ifdef SW_USE_OPENSSL
     SSL *ssl;
     uint32_t ssl_state;
-#endif
 
     /**
      * Only used for getsockname, written by the OS, not user. This is the exact actual address.
@@ -305,15 +313,15 @@ struct Socket {
     bool set_fd_option(int _nonblock, int _cloexec);
 
     int set_option(int level, int optname, int optval) const {
-        return setsockopt(fd, level, optname, &optval, sizeof(optval));
+        return setsockopt(fd, level, optname, reinterpret_cast<const char *>(&optval), sizeof(optval));
     }
 
     int set_option(int level, int optname, const void *optval, socklen_t optlen) const {
-        return setsockopt(fd, level, optname, optval, optlen);
+        return setsockopt(fd, level, optname, static_cast<const char *>(optval), optlen);
     }
 
     int get_option(int level, int optname, void *optval, socklen_t *optlen) const {
-        return getsockopt(fd, level, optname, optval, optlen);
+        return getsockopt(fd, level, optname, static_cast<char *>(optval), optlen);
     }
 
     int get_option(int level, int optname, int *optval) const {
@@ -321,7 +329,7 @@ struct Socket {
         return get_option(level, optname, optval, &optlen);
     }
 
-    int get_fd() const {
+    swSocketFd get_fd() const {
         return fd;
     }
 
@@ -337,8 +345,8 @@ struct Socket {
         return out_buffer ? out_buffer->length() : 0;
     }
 
-    int move_fd() {
-        int sock_fd = fd;
+    swSocketFd move_fd() {
+        swSocketFd sock_fd = fd;
         fd = SW_BAD_SOCKET;
         return sock_fd;
     }
@@ -375,7 +383,22 @@ struct Socket {
     ssize_t writev(IOVector *io_vector);
 
     ssize_t writev(const iovec *iov, size_t iovcnt) const {
+#ifdef _WIN32
+        // Windows does not have writev(), use WSASend with WSABUF
+        // This inline implementation converts iovec to WSABUF and calls WSASend
+        DWORD bytes_sent = 0;
+        WSABUF *wsabuf = reinterpret_cast<WSABUF *>(_alloca(iovcnt * sizeof(WSABUF)));
+        for (size_t i = 0; i < iovcnt; i++) {
+            wsabuf[i].buf = static_cast<char *>(iov[i].iov_base);
+            wsabuf[i].len = static_cast<ULONG>(iov[i].iov_len);
+        }
+        if (WSASend(fd, wsabuf, static_cast<DWORD>(iovcnt), &bytes_sent, 0, nullptr, nullptr) == SOCKET_ERROR) {
+            return -1;
+        }
+        return static_cast<ssize_t>(bytes_sent);
+#else
         return ::writev(fd, iov, iovcnt);
+#endif
     }
 
     /**
@@ -406,14 +429,15 @@ struct Socket {
 
     int connect(const std::string &host, int port) const {
         Address addr;
-        addr.assign(socket_type, host, port);
+        if (sw_unlikely(!addr.assign(socket_type, host, port))) {
+            return SW_ERR;
+        }
         return connect(addr);
     }
 
     int connect_sync(const Address &sa);
     ReturnCode connect_async(const Address &sa);
 
-#ifdef SW_USE_OPENSSL
     void ssl_clear_error() {
         ERR_clear_error();
         ssl_want_read = 0;
@@ -442,7 +466,6 @@ struct Socket {
     bool ssl_shutdown();
     void ssl_close();
     static const char *ssl_get_error_reason(int *reason);
-#endif
 
     ssize_t recvfrom(char *_buf, size_t _len, int flags, Address *sa) const {
         sa->len = sizeof(sa->addr);
@@ -464,7 +487,7 @@ struct Socket {
         return events & SW_EVENT_WRITE;
     }
 
-    int wait_event(int timeout_ms, int events) const;
+    int wait_event(int timeout_ms, int _events) const;
     bool wait_for(const std::function<ReturnCode()> &fn, int event, int timeout_msec = -1);
     int what_event_want(int default_event) const;
     void free();
@@ -538,11 +561,19 @@ struct Socket {
     }
 
     ssize_t write(const void *_buf, size_t _len) const {
+#ifdef _WIN32
+        return ::send(fd, static_cast<const char *>(_buf), _len, 0);
+#else
         return ::write(fd, _buf, _len);
+#endif
     }
 
     ssize_t read(void *_buf, size_t _len) const {
+#ifdef _WIN32
+        return ::recv(fd, static_cast<char *>(_buf), _len, 0);
+#else
         return ::read(fd, _buf, _len);
+#endif
     }
 
     /**
@@ -572,7 +603,7 @@ struct Socket {
     }
 
     ssize_t sendto(const Address &dst_addr, const void *data, size_t len, int flags = 0) const {
-        return ::sendto(fd, data, len, flags, &dst_addr.addr.ss, dst_addr.len);
+        return ::sendto(fd, static_cast<const char *>(data), len, flags, &dst_addr.addr.ss, dst_addr.len);
     }
 
     int catch_error(int err);
@@ -619,7 +650,7 @@ int getaddrinfo(GetaddrinfoRequest *req);
  * When the socket is released, it will close the file descriptor (fd).
  * If you do not want the fd to be closed, use `socket->move_fd()` to relinquish ownership of the fd.
  */
-network::Socket *make_socket(int fd, FdType fd_type);
+network::Socket *make_socket(swSocketFd fd, FdType fd_type);
 /**
  * The following three functions will return a null pointer if the socket creation fails.
  * It is essential to check the return value;

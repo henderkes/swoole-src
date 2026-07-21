@@ -18,19 +18,14 @@
 #include "swoole_util.h"
 
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
-
-#if defined(__linux__)
-#include <sys/prctl.h>
-#elif defined(__FreeBSD__)
-#include <sys/procctl.h>
-#endif
 
 namespace swoole {
 /**
  * The functionality of the Manager class is similar to that of the ProcessPool,
  * but due to the more complex management requirements for processes in the Server module, the ProcessPool falls short.
- * Therefore, we ad an new class, and the Manager class should reuse the ProcessPool code as much as possible.
+ * Therefore, we add a new class, and the Manager class should reuse the ProcessPool code as much as possible.
  */
 struct Manager {
     bool reload_all_worker;
@@ -56,15 +51,15 @@ void Manager::timer_callback(Timer *timer, TimerNode *tnode) {
 }
 
 int Server::start_manager_process() {
-    SW_LOOP_N(worker_num) {
-        create_worker(get_worker(i));
+    if (!create_event_workers()) {
+        return SW_ERR;
     }
 
     if (get_event_worker_pool()->create_message_box(SW_MESSAGE_BOX_SIZE) == SW_ERR) {
         return SW_ERR;
     }
 
-    if (get_user_worker_num() > 0 && create_user_workers() < 0) {
+    if (get_user_worker_num() > 0 && !create_user_workers()) {
         return SW_ERR;
     }
 
@@ -87,7 +82,7 @@ int Server::start_manager_process() {
 
         SW_LOOP_N(worker_num) {
             Worker *worker = get_worker(i);
-            if (factory->spawn_event_worker(worker) < 0) {
+            if (factory_->spawn_event_worker(worker) < 0) {
                 swoole_sys_error("failed to fork event worker");
                 return;
             }
@@ -95,7 +90,7 @@ int Server::start_manager_process() {
 
         if (!user_worker_list.empty()) {
             for (auto worker : user_worker_list) {
-                if (factory->spawn_user_worker(worker) < 0) {
+                if (factory_->spawn_user_worker(worker) < 0) {
                     swoole_sys_error("failed to fork user worker");
                     return;
                 }
@@ -119,7 +114,7 @@ int Server::start_manager_process() {
 
 void Manager::wait(Server *_server) {
     server_ = _server;
-    server_->manager = this;
+    server_->manager_ = this;
 
     ProcessPool *pool = server_->get_event_worker_pool();
     ProcessPool *task_pool = server_->get_task_worker_pool();
@@ -142,13 +137,13 @@ void Manager::wait(Server *_server) {
 #endif
 
     if (_server->is_process_mode()) {
-#if defined(__linux__)
-        prctl(PR_SET_PDEATHSIG, SIGTERM);
-#elif defined(__FreeBSD__)
-        int sigid = SIGTERM;
-        procctl(P_PID, 0, PROC_PDEATHSIG_CTL, &sigid);
-#endif
+        swoole_set_process_death_signal(SIGTERM);
+
         _server->gs->manager_barrier.wait();
+
+        if (_server->reload_async && swoole_is_root_user() && !_server->user_.empty()) {
+            swoole_set_isolation(_server->group_, _server->user_, _server->chroot_);
+        }
     }
 
     if (_server->isset_hook(Server::HOOK_MANAGER_START)) {
@@ -182,11 +177,12 @@ void Manager::wait(Server *_server) {
                 WorkerStopMessage worker_stop_msg;
                 memcpy(&worker_stop_msg, msg.data, sizeof(worker_stop_msg));
                 if (worker_stop_msg.worker_id >= _server->worker_num) {
-                    _server->factory->spawn_task_worker(_server->get_worker(worker_stop_msg.worker_id));
+                    _server->factory_->spawn_task_worker(_server->get_worker(worker_stop_msg.worker_id));
                 } else {
                     Worker *worker = _server->get_worker(worker_stop_msg.worker_id);
-                    _server->factory->spawn_event_worker(worker);
+                    _server->factory_->spawn_event_worker(worker);
                 }
+                _server->detached_processes.insert(worker_stop_msg.pid);
             }
             pool->read_message = false;
         }
@@ -216,17 +212,25 @@ void Manager::wait(Server *_server) {
                 if (_server->task_worker_num > 0) {
                     reload_task->add_workers(_server->get_task_worker_pool()->workers, _server->task_worker_num);
                 }
+                /**
+                 * When the `reload_async` option is enabled, the SIGTERM signal will be sent to all work processes
+                 * immediately. When the work process receives the signal, it will remove the event listening of the
+                 * work process pipeline, no longer receive data, and then send a process exit message to the management
+                 * process. When the management process receives the message, it will immediately create a new worker
+                 * process. At this time, there will be two processes at the same time. The old process will exit by
+                 * itself after completing the legacy tasks, and the new client request data and tasks will be processed
+                 * by the new worker process.
+                 */
                 if (_server->reload_async) {
-                    for (auto elem : reload_task->workers) {
-                        if (swoole_kill(elem.first, SIGTERM) < 0) {
-                            swoole_sys_warning("failed to kill(%d, SIGTERM) worker#[%d]", elem.first, elem.second->id);
-                        }
-                    }
+                    reload_task->kill_all(SIGTERM);
+                } else {
+                    goto _kill_worker;
                 }
-                goto _kill_worker;
             } else if (reload_task_worker) {  // only reload task workers
                 pool->reload_init = reload_task_worker = false;
                 if (_server->task_worker_num == 0) {
+                    delete pool->reload_task;
+                    pool->reload_task = nullptr;
                     swoole_warning("cannot reload task workers, task workers is not started");
                     continue;
                 }
@@ -237,42 +241,21 @@ void Manager::wait(Server *_server) {
                 auto reload_task = pool->reload_task;
                 reload_task->add_workers(_server->get_task_worker_pool()->workers, _server->task_worker_num);
                 goto _kill_worker;
-            } else if (exit_status.get_pid() < 0) {
+            }
+            if (exit_status.get_pid() < 0) {
                 continue;
             }
-
-            // event workers
-            SW_LOOP_N(_server->worker_num) {
-                Worker *worker = _server->get_worker(i);
-                // find worker
-                if (exit_status.get_pid() != worker->pid) {
-                    continue;
-                }
-
-                // check the process return code and signal
-                _server->factory->check_worker_exit_status(worker, exit_status);
-
-                do {
-                    if (_server->factory->spawn_event_worker(worker) < 0) {
-                        SW_START_SLEEP;
-                        continue;
-                    }
-                    break;
-                } while (true);
-            }
-
-            // task worker
-            if (task_pool->map_) {
-                auto iter = task_pool->map_->find(exit_status.get_pid());
-                if (iter != task_pool->map_->end()) {
-                    _server->factory->check_worker_exit_status(iter->second, exit_status);
-                    _server->factory->spawn_task_worker(iter->second);
-                }
-            }
-            // user process
-            if (!_server->user_worker_map.empty()) {
-                Server::wait_other_worker(pool, exit_status);
-            }
+            /**
+             * Restart a worker process after it exits. This mechanism does not rely on signals; instead, the process ID
+             * is returned by the `wait()` system call. Internally, the process table is consulted to locate the
+             * corresponding worker process object, which is then recreated in place. For example, if worker process No.
+             * 1 exits, a new one will be started in its stead.
+             */
+            _server->restart_worker_process(exit_status);
+            /**
+             * Remove this process from the reload task. This PID list is a snapshot taken when signal USR1 or USR2 is
+             * received. Once all PIDs in the reload task list have exited, the reload task will be destroyed.
+             */
             if (pool->reload_task) {
                 pool->reload_task->remove(exit_status.get_pid());
             }
@@ -324,9 +307,9 @@ void Manager::wait(Server *_server) {
          */
         alarm(_server->max_wait_time * 2);
     }
-    _server->factory->kill_event_workers();
-    _server->factory->kill_task_workers();
-    _server->factory->kill_user_workers();
+    _server->factory_->kill_event_workers();
+    _server->factory_->kill_task_workers();
+    _server->factory_->kill_user_workers();
     // force kill
     if (_server->max_wait_time) {
         alarm(0);
@@ -357,10 +340,10 @@ void Manager::reopen_logger() const {
 
 void Manager::signal_handler(int signo) {
     Server *_server = sw_server();
-    if (!_server || !_server->manager) {
+    if (!_server || !_server->manager_) {
         return;
     }
-    Manager *manager = _server->manager;
+    Manager *manager = _server->manager_;
     ProcessPool *pool = _server->get_event_worker_pool();
 
     switch (signo) {
@@ -395,48 +378,33 @@ void Manager::signal_handler(int signo) {
 /**
  * @return: success returns pid, failure returns SW_ERR.
  */
-int Server::wait_other_worker(ProcessPool *pool, const ExitStatus &exit_status) {
-    auto serv = static_cast<Server *>(pool->ptr);
-    Worker *exit_worker = nullptr;
-    int worker_type;
+pid_t Server::restart_worker_process(const ExitStatus &exit_status) {
+    pid_t exited_pid = exit_status.get_pid();
+    Worker *exited_worker = get_worker_by_pid(exited_pid);
 
-    do {
-        if (serv->get_task_worker_pool()->map_) {
-            const auto iter = serv->get_task_worker_pool()->map_->find(exit_status.get_pid());
-            if (iter != serv->get_task_worker_pool()->map_->end()) {
-                worker_type = SW_TASK_WORKER;
-                exit_worker = iter->second;
-                break;
-            }
-        }
-        if (!serv->user_worker_map.empty()) {
-            const auto iter = serv->user_worker_map.find(exit_status.get_pid());
-            if (iter != serv->user_worker_map.end()) {
-                worker_type = SW_USER_WORKER;
-                exit_worker = iter->second;
-                break;
-            }
+    if (exited_worker == nullptr) {
+        // Exception: Received an exit signal from an unknown process
+        if (detached_processes.find(exited_pid) == detached_processes.end()) {
+            swoole_warning("Unknown type child process [%d] exited", exited_pid);
+        } else {
+            swoole_trace_log(SW_TRACE_SERVER, "Detached process [%d] exited normally", exited_pid);
+            detached_processes.erase(exited_pid);
         }
         return SW_ERR;
-    } while (false);
-
-    serv->factory->check_worker_exit_status(exit_worker, exit_status);
-
-    pid_t new_process_pid = -1;
-
-    switch (worker_type) {
-    case SW_TASK_WORKER:
-        new_process_pid = serv->factory->spawn_task_worker(exit_worker);
-        break;
-    case SW_USER_WORKER:
-        new_process_pid = serv->factory->spawn_user_worker(exit_worker);
-        break;
-    default:
-        /* never here */
-        abort();
     }
 
-    return new_process_pid;
+    factory_->check_worker_exit_status(exited_worker, exit_status);
+
+    if (exited_worker->type == SW_EVENT_WORKER) {
+        return factory_->spawn_event_worker(exited_worker);
+    } else if (exited_worker->type == SW_TASK_WORKER) {
+        return factory_->spawn_task_worker(exited_worker);
+    } else if (exited_worker->type == SW_USER_WORKER) {
+        return factory_->spawn_user_worker(exited_worker);
+    } else {
+        swoole_warning("Unknown worker [pid=%d] type [%d]", exited_pid, exited_worker->type);
+        return SW_ERR;
+    }
 }
 
 /**
@@ -489,9 +457,9 @@ bool Server::reload(bool reload_all_workers) const {
     }
 
     if (reload_all_workers) {
-        manager->reload_all_worker = true;
+        manager_->reload_all_worker = true;
     } else {
-        manager->reload_task_worker = true;
+        manager_->reload_task_worker = true;
     }
     return true;
 }

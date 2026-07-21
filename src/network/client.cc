@@ -14,8 +14,6 @@
  +----------------------------------------------------------------------+
  */
 
-#include "swoole.h"
-#include "swoole_api.h"
 #include "swoole_string.h"
 #include "swoole_socket.h"
 #include "swoole_timer.h"
@@ -110,7 +108,7 @@ int Client::bind(const std::string &addr, int port) const {
         swoole_sys_warning("setsockopt(%d, SO_REUSEADDR) failed", socket->get_fd());
     }
     if (socket->bind(addr, port) < 0) {
-        swoole_set_last_error(errno);
+        swoole_set_last_error(sw_errno());
         return SW_ERR;
     }
     return SW_OK;
@@ -165,20 +163,20 @@ int Client::sendto(const std::string &host, int port, const char *data, size_t l
         return SW_ERR;
     }
 
-    Address remote_addr;
-    if (!remote_addr.assign(socket->socket_type, host, port, !async)) {
+    Address tmp_addr;
+    if (!tmp_addr.assign(socket->socket_type, host, port, !async)) {
         return SW_ERR;
     }
 
-    if (socket->sendto(remote_addr, data, len, 0) < 0) {
-        swoole_set_last_error(errno);
+    if (socket->sendto(tmp_addr, data, len, 0) < 0) {
+        swoole_set_last_error(sw_errno());
         return SW_ERR;
     }
 
     return SW_OK;
 }
 
-int Client::get_peer_name(Address *addr) {
+int Client::get_peer_name(Address *addr) const {
     if (socket->is_dgram()) {
         *addr = remote_addr;
         return SW_OK;
@@ -211,6 +209,8 @@ int Client::shutdown(int _how) {
             return SW_ERR;
         } else {
             shutdown_read = true;
+            shutdown_write = true;
+            shutdown_rw = true;
             return SW_OK;
         }
     } else {
@@ -224,7 +224,6 @@ bool Client::socks5_handshake(const char *recv_data, size_t length) {
     return socks5_proxy->handshake(recv_data, length, send_fn);
 }
 
-#ifdef SW_USE_OPENSSL
 #ifdef SW_SUPPORT_DTLS
 void Client::enable_dtls() {
     ssl_context->protocols = SW_SSL_DTLS;
@@ -254,7 +253,7 @@ int Client::enable_ssl_encrypt() {
     return SW_OK;
 }
 
-int Client::ssl_handshake() {
+int Client::ssl_handshake() const {
     if (socket->ssl_state == SW_SSL_STATE_READY) {
         return SW_ERR;
     }
@@ -287,7 +286,7 @@ int Client::ssl_handshake() {
     return SW_OK;
 }
 
-int Client::ssl_verify(int allow_self_signed) {
+int Client::ssl_verify(int allow_self_signed) const {
     if (!socket->ssl_verify(allow_self_signed)) {
         return SW_ERR;
     }
@@ -298,8 +297,6 @@ int Client::ssl_verify(int allow_self_signed) {
 #endif
     return SW_OK;
 }
-
-#endif
 
 static int Client_inet_addr(Client *cli, const char *host, int port) {
     if (!cli->host_preseted) {
@@ -353,29 +350,35 @@ Client::~Client() {
         buffer = nullptr;
     }
     if (async) {
+        // The object must be set to empty here, indicating that the client has been released in the onClose callback
+        socket->object = nullptr;
         socket->free();
     } else {
         delete socket;
     }
 }
 
+/**
+ * There are two situations, 1 While maintaining the connection, the user actively calls the close function to close the
+ * connection. 2 Received readable or writable, close event, and executed the close function at the underlying level
+ */
 int Client::close() {
     if (socket == nullptr || closed) {
         return SW_ERR;
     }
     closed = true;
+    auto _socket = socket;
 
-#ifdef SW_USE_OPENSSL
     if (open_ssl && ssl_context) {
         if (socket->ssl) {
             socket->ssl_close();
         }
     }
-#endif
-
+#ifndef _WIN32
     if (socket->socket_type == SW_SOCK_UNIX_DGRAM) {
         unlink(socket->info.addr.un.sun_path);
     }
+#endif
     if (async) {
         // remove from reactor
         if (!socket->removed) {
@@ -385,27 +388,26 @@ int Client::close() {
             swoole_timer_del(timer);
             timer = nullptr;
         }
-        // onClose callback
+        // execute `onClose` callback
         if (active) {
             active = false;
+            // In the `onClose` callback, the destructor may be executed and the C++ object will be released
             onClose(this);
         }
     } else {
         active = false;
     }
 
-    if (socket->fd == -1) {
+    if (_socket->object == nullptr) {
         return SW_OK;
     }
 
-    /**
-     * fd marked -1, prevent double close
-     */
-    const int fd = socket->fd;
-    socket->fd = -1;
+    // Set `socket->fd` to -1 to prevent duplicate closure of file descriptors
+    const swSocketFd fd = socket->fd;
+    socket->fd = SW_BAD_SOCKET;
     swoole_trace_log(SW_TRACE_CLIENT, "fd=%d", fd);
 
-    return ::close(fd);
+    return sw_close_socket(fd);
 }
 
 static int Client_tcp_connect_sync(Client *cli, const char *host, int port, double timeout, int nonblock) {
@@ -467,11 +469,9 @@ static int Client_tcp_connect_sync(Client *cli, const char *host, int port, doub
             }
         }
 
-#ifdef SW_USE_OPENSSL
         if (cli->open_ssl && cli->ssl_handshake() < 0) {
             return SW_ERR;
         }
-#endif
     }
 
     return ret;
@@ -516,10 +516,10 @@ static int Client_tcp_connect_async(Client *cli, const char *host, int port, dou
 
     do {
         ret = cli->socket->connect(cli->server_addr);
-        if (ret < 0 && errno == EINTR) {
+        if (ret < 0 && sw_errno() == EINTR) {
             continue;
         }
-        if ((ret < 0 && errno == EINPROGRESS) || ret == 0) {
+        if ((ret < 0 && sw_errno() == EINPROGRESS) || ret == 0) {
             /**
              * A return value of 0 indicates that the connection has been successfully established,
              * and there is no need to add a timer to check for connection timeouts.
@@ -573,7 +573,7 @@ static ssize_t Client_tcp_send_sync(Client *cli, const char *data, size_t length
 
 static int Client_tcp_sendfile_sync(Client *cli, const char *filename, off_t offset, size_t length) {
     if (cli->socket->sendfile_sync(filename, offset, length) < 0) {
-        swoole_set_last_error(errno);
+        swoole_set_last_error(sw_errno());
         return SW_ERR;
     }
     return SW_OK;
@@ -581,7 +581,7 @@ static int Client_tcp_sendfile_sync(Client *cli, const char *filename, off_t off
 
 static int Client_tcp_sendfile_async(Client *cli, const char *filename, off_t offset, size_t length) {
     if (cli->socket->sendfile_async(filename, offset, length) < 0) {
-        swoole_set_last_error(errno);
+        swoole_set_last_error(sw_errno());
         return SW_ERR;
     }
     if (swoole_event_add_or_update(cli->socket, SW_EVENT_WRITE) == SW_ERR) {
@@ -598,7 +598,7 @@ static ssize_t Client_tcp_recv_sync(Client *cli, char *data, size_t len, int fla
      * which should be set to either EAGAIN or ETIMEDOUT.
      */
     if (rv == -1 && swoole_get_last_error() == SW_ERROR_SOCKET_POLL_TIMEOUT) {
-        errno = EAGAIN;
+        sw_set_errno(EAGAIN);
     }
     return rv;
 }
@@ -641,6 +641,7 @@ static int Client_udp_connect(Client *cli, const char *host, int port, double ti
     }
 
     if (cli->socket->socket_type == SW_SOCK_UNIX_DGRAM) {
+#ifndef _WIN32
         sockaddr_un *client_addr = &cli->socket->info.addr.un;
         sprintf(client_addr->sun_path, "/tmp/swoole-client.%d.%d.sock", getpid(), cli->socket->fd);
         client_addr->sun_family = AF_UNIX;
@@ -650,9 +651,9 @@ static int Client_udp_connect(Client *cli, const char *host, int port, double ti
             swoole_sys_warning("bind(%s) failed", client_addr->sun_path);
             return SW_ERR;
         }
+#endif
     }
 
-#ifdef SW_USE_OPENSSL
     if (cli->open_ssl)
 #ifdef SW_SUPPORT_DTLS
     {
@@ -664,7 +665,6 @@ static int Client_udp_connect(Client *cli, const char *host, int port, double ti
         swoole_warning("DTLS support require openssl-1.1 or later");
         return SW_ERR;
     }
-#endif
 #endif
 
     if (udp_connect != 1) {
@@ -680,11 +680,9 @@ static int Client_udp_connect(Client *cli, const char *host, int port, double ti
             }
             execute_onConnect(cli);
         }
-#ifdef SW_USE_OPENSSL
         if (cli->open_ssl && cli->ssl_handshake() < 0) {
             return SW_ERR;
         }
-#endif
         return SW_OK;
     } else {
         cli->active = false;
@@ -722,15 +720,11 @@ static int Client_onPackage(const Protocol *proto, Socket *conn, const RecvData 
 }
 
 static int Client_onStreamRead(Reactor *reactor, Event *event) {
-    ssize_t n = -1;
+    ssize_t n;
     auto *cli = (Client *) event->socket->object;
     char *buf = cli->buffer->str + cli->buffer->length;
     ssize_t buf_size = cli->buffer->size - cli->buffer->length;
-#ifdef SW_USE_OPENSSL
     bool do_ssl_handshake = cli->open_ssl;
-#else
-    bool do_ssl_handshake = false;
-#endif
 
     if (cli->http_proxy && cli->http_proxy->state != SW_HTTP_PROXY_STATE_READY) {
         n = event->socket->recv(buf, buf_size, 0);
@@ -764,7 +758,7 @@ static int Client_onStreamRead(Reactor *reactor, Event *event) {
             goto _connect_fail;
         }
         cli->buffer->length += n;
-        if (!cli->socks5_handshake(buf, buf_size)) {
+        if (!cli->socks5_handshake(buf, n)) {
             swoole_set_last_error(SW_ERROR_SOCKS5_HANDSHAKE_FAILED);
             goto _connect_fail;
         }
@@ -778,7 +772,6 @@ static int Client_onStreamRead(Reactor *reactor, Event *event) {
         }
     }
 
-#ifdef SW_USE_OPENSSL
     if (cli->open_ssl && cli->socket->ssl_state != SW_SSL_STATE_READY) {
         if (cli->ssl_handshake() < 0) {
             swoole_set_last_error(SW_ERROR_SSL_HANDSHAKE_FAILED);
@@ -791,7 +784,6 @@ static int Client_onStreamRead(Reactor *reactor, Event *event) {
             return SW_OK;
         }
     }
-#endif
 
     if (cli->open_eof_check || cli->open_length_check) {
         Socket *conn = cli->socket;
@@ -819,7 +811,7 @@ static int Client_onStreamRead(Reactor *reactor, Event *event) {
 
     n = event->socket->recv(buf, buf_size, 0);
     if (n < 0) {
-        switch (event->socket->catch_read_error(errno)) {
+        switch (event->socket->catch_read_error(sw_errno())) {
         case SW_ERROR:
             swoole_sys_warning("Read from socket[%d] failed", event->fd);
             return SW_OK;
@@ -869,11 +861,9 @@ static void Client_onTimeout(Timer *timer, TimerNode *tnode) {
 
     cli->timer = nullptr;
 
-#ifdef SW_USE_OPENSSL
     if (cli->open_ssl && cli->socket->ssl_state != SW_SSL_STATE_READY) {
         cli->active = false;
     }
-#endif
     if (cli->socks5_proxy && cli->socks5_proxy->state != SW_SOCKS5_STATE_READY) {
         cli->active = false;
     } else if (cli->http_proxy && cli->http_proxy->state != SW_HTTP_PROXY_STATE_READY) {
@@ -922,7 +912,6 @@ static int Client_onWrite(Reactor *reactor, Event *event) {
     int err;
 
     if (cli->active) {
-#ifdef SW_USE_OPENSSL
         if (cli->open_ssl && _socket->ssl_state == SW_SSL_STATE_WAIT_STREAM) {
             if (cli->ssl_handshake() < 0) {
                 swoole_set_last_error(SW_ERROR_SSL_HANDSHAKE_FAILED);
@@ -936,7 +925,6 @@ static int Client_onWrite(Reactor *reactor, Event *event) {
                 return SW_OK;
             }
         }
-#endif
         if (Reactor::_writable_callback(reactor, event) < 0) {
             return SW_ERR;
         }
@@ -975,7 +963,6 @@ static int Client_onWrite(Reactor *reactor, Event *event) {
             swoole_trace_log(SW_TRACE_HTTP_CLIENT, "proxy request: <<EOF\n%.*sEOF", (int) n, proxy_buf->str);
             return cli->send(proxy_buf->str, n, 0);
         }
-#ifdef SW_USE_OPENSSL
         if (cli->open_ssl) {
             if (cli->ssl_handshake() < 0) {
                 swoole_set_last_error(SW_ERROR_SSL_HANDSHAKE_FAILED);
@@ -986,12 +973,9 @@ static int Client_onWrite(Reactor *reactor, Event *event) {
             return SW_OK;
         }
     _connect_success:
-#endif
         execute_onConnect(cli);
     } else {
-#ifdef SW_USE_OPENSSL
     _connect_fail:
-#endif
         cli->active = false;
         cli->close();
         cli->onError(cli);

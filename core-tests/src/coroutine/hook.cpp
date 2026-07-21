@@ -26,7 +26,6 @@ using namespace swoole::test;
 using swoole::Coroutine;
 using swoole::File;
 using swoole::String;
-using swoole::coroutine::Socket;
 using swoole::coroutine::System;
 using swoole::test::coroutine;
 
@@ -499,8 +498,6 @@ TEST(coroutine_hook, lseek) {
     ASSERT_EQ(offset, 0);
 }
 
-extern std::pair<std::shared_ptr<Socket>, std::shared_ptr<Socket>> create_socket_pair();
-
 TEST(coroutine_hook, socket_close) {
     coroutine::run([&](void *arg) {
         auto pair = create_socket_pair();
@@ -747,5 +744,34 @@ TEST(coroutine_hook, ftruncate) {
         ASSERT_TRUE(write_length == static_cast<ssize_t>(length));
         ASSERT_TRUE(swoole_coroutine_ftruncate(fd, 0) == 0);
         swoole_coroutine_close(fd);
+    });
+}
+
+TEST(coroutine_hook, get_socket_fail) {
+    {
+        auto rs = swoole_coroutine_get_socket_object(999);
+        ASSERT_EQ(errno, ENOTSOCK);
+        ASSERT_EQ(rs, nullptr);
+    }
+
+    {
+        int fd;
+        coroutine::run([&](void *arg) {
+            fd = swoole_coroutine_socket(AF_INET, SOCK_STREAM, 0);
+            ASSERT_GT(errno, 0);
+        });
+
+        auto rs = swoole_coroutine_get_socket_object_ex(fd);
+        ASSERT_EQ(errno, EWOULDBLOCK);
+        ASSERT_EQ(rs, nullptr);
+        swoole_coroutine_close(fd);
+    }
+}
+
+TEST(coroutine_hook, create_socket_fail) {
+    coroutine::run([&](void *arg) {
+        int fd = swoole_coroutine_socket(AF_INET + 99, SOCK_CLOEXEC, 0);
+        ASSERT_EQ(fd, -1);
+        ASSERT_EQ(errno, EAFNOSUPPORT);
     });
 }

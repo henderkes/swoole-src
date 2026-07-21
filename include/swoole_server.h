@@ -27,7 +27,7 @@
 #include "swoole_channel.h"
 #include "swoole_message_bus.h"
 
-#ifdef SW_USE_OPENSSL
+#ifdef SW_SUPPORT_DTLS
 #include "swoole_dtls.h"
 #endif
 
@@ -49,17 +49,21 @@ namespace swoole {
 
 namespace http_server {
 struct Request;
-}
+struct RewriteRule;
+class StaticHandler;
+}  // namespace http_server
 
 class Server;
+#ifndef _WIN32
 struct Manager;
+#endif
 class Thread;
 
 typedef std::function<void(void)> WorkerFn;
 
 struct Session {
     SessionId id;
-    int fd;
+    swSocketFd fd;
     uint32_t reactor_id : 8;
     uint32_t reserve_ : 24;
 };
@@ -72,24 +76,19 @@ struct Connection {
      */
     uint8_t active;
     SocketType socket_type;
-    int fd;
+    swSocketFd fd;
     int worker_id;
     SessionId session_id;
     //--------------------------------------------------------------
-#ifdef SW_USE_OPENSSL
     uint8_t ssl;
     uint8_t ssl_ready;
-#endif
     uint8_t overflow;
     uint8_t high_watermark;
     uint8_t http_upgrade;
     uint8_t http2_stream;
-#ifdef SW_HAVE_ZLIB
     uint8_t websocket_compression;
-#endif
     // If it is equal to 1, it means server actively closed the connection
     uint8_t close_actively;
-    uint8_t closed;
     uint8_t close_queued;
     uint8_t closing;
     uint8_t close_reset;
@@ -100,10 +99,11 @@ struct Connection {
     uint8_t close_force;
     ReactorId reactor_id;
     uint16_t close_errno;
-    int server_fd;
     sw_atomic_t recv_queued_bytes;
     uint32_t send_queued_bytes;
     uint16_t waiting_time;
+    uint16_t local_port;
+    uint16_t local_addr_index;
     TimerNode *timer;
     /**
      * socket address
@@ -137,11 +137,36 @@ struct Connection {
      */
     String *websocket_buffer;
 
-#ifdef SW_USE_OPENSSL
     String *ssl_client_cert;
     pid_t ssl_client_cert_pid;
-#endif
     sw_atomic_t lock;
+    sw_atomic_t closed;
+    int server_fd;
+};
+
+// Snapshot data consumed by the PHP wrapper without exposing Connection internals.
+struct ClientInfoSnapshot {
+    SessionId session_id = 0;
+    swSocketFd server_fd = 0;
+    swSocketFd socket_fd = 0;
+    SocketType socket_type = SW_SOCK_TCP;
+    ReactorId reactor_id = 0;
+    int worker_id = 0;
+    uint32_t uid = 0;
+    uint8_t websocket_status = 0;
+    int close_errno = 0;
+    sw_atomic_t recv_queued_bytes = 0;
+    uint32_t send_queued_bytes = 0;
+    double connect_time = 0;
+    double last_recv_time = 0;
+    double last_send_time = 0;
+    double last_dispatch_time = 0;
+    uint16_t remote_port = 0;
+    uint16_t server_port = 0;
+    std::string remote_ip;
+    std::string ssl_client_cert;
+    bool has_server_port = false;
+    bool has_ssl_client_cert = false;
 };
 
 //------------------------------------ReactorThread-------------------------------------------
@@ -174,6 +199,7 @@ struct ServerPortGS {
 };
 
 struct ListenPort {
+    uint16_t object_id;
     /**
      * tcp socket listen backlog
      */
@@ -228,17 +254,9 @@ struct ListenPort {
      */
     bool open_websocket_protocol = false;
     /**
-     * open websocket close frame
+     * Relevant settings of websocket server
      */
-    bool open_websocket_close_frame = false;
-    /**
-     * open websocket ping frame
-     */
-    bool open_websocket_ping_frame = false;
-    /**
-     * open websocket pong frame
-     */
-    bool open_websocket_pong_frame = false;
+    WebSocketSettings websocket_settings = {};
     /**
      *  one package: length check
      */
@@ -264,16 +282,11 @@ struct ListenPort {
      */
     bool open_tcp_keepalive = false;
     /**
-     * Sec-WebSocket-Protocol
-     */
-    std::string websocket_subprotocol;
-    /**
      * set socket option
      */
     int kernel_socket_recv_buffer_size = 0;
     int kernel_socket_send_buffer_size = 0;
 
-#ifdef SW_USE_OPENSSL
     std::shared_ptr<SSLContext> ssl_context = nullptr;
     std::unordered_map<std::string, std::shared_ptr<SSLContext>> sni_contexts;
 
@@ -295,7 +308,6 @@ struct ListenPort {
         *new_ctx = *ssl_context;
         return new_ctx;
     }
-#endif
 
     ServerPortGS *gs = nullptr;
 
@@ -345,7 +357,6 @@ struct ListenPort {
     static int readable_callback_http(Reactor *reactor, ListenPort *lp, Event *event);
     static int readable_callback_redis(Reactor *reactor, ListenPort *lp, Event *event);
 
-#ifdef SW_USE_OPENSSL
     bool ssl_context_init();
     bool ssl_context_create(SSLContext *context) const;
     bool ssl_create(network::Socket *sock);
@@ -473,20 +484,24 @@ struct ListenPort {
     }
 
     static int ssl_server_sni_callback(SSL *ssl, int *al, void *arg);
-#endif
     void clear_protocol();
+
     network::Socket *get_socket() const {
         return socket;
     }
+
     int get_port() const {
         return port;
     }
+
     const char *get_host() const {
         return host.c_str();
     }
+
     SocketType get_type() const {
         return type;
     }
+
     int get_fd() const {
         return socket ? socket->fd : -1;
     }
@@ -539,12 +554,14 @@ class Factory {
     explicit Factory(Server *_server) {
         server_ = _server;
     }
+#ifndef _WIN32
     pid_t spawn_event_worker(Worker *worker) const;
     pid_t spawn_user_worker(Worker *worker) const;
     pid_t spawn_task_worker(Worker *worker) const;
     void kill_user_workers() const;
     void kill_event_workers() const;
     void kill_task_workers() const;
+#endif
     void check_worker_exit_status(Worker *worker, const ExitStatus &exit_status) const;
     virtual ~Factory() = default;
     virtual bool start() = 0;
@@ -568,6 +585,7 @@ class BaseFactory : public Factory {
     bool forward_message(const Session *session, SendData *data) const;
 };
 
+#ifndef _WIN32
 class ProcessFactory : public Factory {
   public:
     explicit ProcessFactory(Server *server);
@@ -579,14 +597,29 @@ class ProcessFactory : public Factory {
     bool notify(DataHead *) override;
     bool end(SessionId session_id, int flags) override;
 };
+#endif
 
 struct ThreadReloadTask {
     Server *server_;
+    uint16_t start_worker_id;
     uint16_t worker_num;
-    uint16_t reloaded_num;
+    uint16_t next_worker_id;
+    std::unordered_set<WorkerId> completed_workers;
 
     bool is_completed() const {
-        return reloaded_num == worker_num;
+        return completed_workers.size() == worker_num;
+    }
+
+    bool has_next() const {
+        return next_worker_id < start_worker_id + worker_num;
+    }
+
+    bool contains(WorkerId worker_id) const {
+        return worker_id >= start_worker_id && worker_id < start_worker_id + worker_num;
+    }
+
+    bool mark_completed(WorkerId worker_id) {
+        return contains(worker_id) && completed_workers.emplace(worker_id).second;
     }
 
     ThreadReloadTask(Server *_server, bool _reload_all_workers);
@@ -606,6 +639,7 @@ class ThreadFactory : public BaseFactory {
     void create_message_bus() const;
     void destroy_message_bus();
     void do_reload();
+    void finish_reload_worker(Worker *worker);
     void push_to_wait_queue(Worker *worker);
 
   public:
@@ -652,6 +686,7 @@ enum ServerEventType {
     SW_SERVER_EVENT_SHUTDOWN,
     SW_SERVER_EVENT_COMMAND_REQUEST,
     SW_SERVER_EVENT_COMMAND_RESPONSE,
+    SW_SERVER_EVENT_SHUTDOWN_SIGNAL,
 };
 
 class Server {
@@ -691,14 +726,18 @@ class Server {
 
     enum Mode {
         MODE_BASE = 1,
+#ifndef _WIN32
         MODE_PROCESS = 2,
+#endif
         MODE_THREAD = 3,
     };
 
     enum TaskIpcMode {
+#ifndef _WIN32
         TASK_IPC_UNIXSOCK = 1,
         TASK_IPC_MSGQUEUE = 2,
         TASK_IPC_PREEMPTIVE = 3,
+#endif
         TASK_IPC_STREAM = 4,
     };
 
@@ -900,7 +939,9 @@ class Server {
     int *cpu_affinity_available = nullptr;
     int cpu_affinity_available_num = 0;
 
+#ifndef _WIN32
     UnixSocket *pipe_command = nullptr;
+#endif
     MessageBus message_bus;
 
     double send_timeout = 0;
@@ -930,11 +971,15 @@ class Server {
     void *private_data_3 = nullptr;
     void *private_data_4 = nullptr;
 
-    Factory *factory = nullptr;
-    Manager *manager = nullptr;
+    Factory *factory_ = nullptr;
+#ifndef _WIN32
+    Manager *manager_ = nullptr;
+#endif
 
     std::vector<ListenPort *> ports;
+#ifndef _WIN32
     std::vector<std::shared_ptr<UnixSocket>> worker_pipes;
+#endif
 
     ListenPort *get_primary_port() const {
         return ports.front();
@@ -981,12 +1026,35 @@ class Server {
         return get_port_by_fd(conn->fd);
     }
 
+    uint32_t get_package_max_length(Connection *conn) {
+        return get_port_by_fd(conn->fd)->protocol.package_max_length;
+    }
+
     network::Socket *get_server_socket(int fd) const {
-        return connection_list[fd].socket;
+        Connection *conn = get_connection(fd);
+        if (sw_unlikely(!conn || conn->fd != fd || !conn->socket)) {
+            return nullptr;
+        }
+        if (sw_unlikely(conn->socket->fd_type != SW_FD_STREAM_SERVER && conn->socket->fd_type != SW_FD_DGRAM_SERVER)) {
+            return nullptr;
+        }
+        return conn->socket;
+    }
+
+    network::Socket *get_server_socket(int fd, SocketType expected_type) const {
+        network::Socket *socket = get_server_socket(fd);
+        if (sw_unlikely(!socket || socket->socket_type != expected_type)) {
+            return nullptr;
+        }
+        return socket;
     }
 
     network::Socket *get_command_reply_socket() const {
+#ifdef _WIN32
+        return get_worker(0)->pipe_master;
+#else
         return is_base_mode() ? get_worker(0)->pipe_master : pipe_command->get_socket(false);
+#endif
     }
 
     network::Socket *get_worker_pipe_master(WorkerId id) const {
@@ -1038,7 +1106,13 @@ class Server {
      *  task process
      */
     uint32_t task_worker_num = 0;
-    uint8_t task_ipc_mode = TASK_IPC_UNIXSOCK;
+    uint8_t task_ipc_mode =
+#ifdef _WIN32
+        SW_IPC_SOCKET
+#else
+        TASK_IPC_UNIXSOCK
+#endif
+        ;
     uint32_t task_max_request = 0;
     uint32_t task_max_request_grace = 0;
     std::vector<std::shared_ptr<Pipe>> task_notify_pipes;
@@ -1048,6 +1122,11 @@ class Server {
      * Used for process management, saving the mapping relationship between PID and worker pointers
      */
     std::unordered_map<pid_t, Worker *> user_worker_map;
+    /**
+     * When asynchronous restart is enabled, the old worker process will be detached first, and a new worker process
+     * will be created immediately. The old process will live and die by itself
+     */
+    std::unordered_set<pid_t> detached_processes;
     /**
      * Shared memory, sharing state between processes
      */
@@ -1086,7 +1165,6 @@ class Server {
      */
     std::string pid_file;
 
-    EventData *last_task = nullptr;
     std::queue<String *> *buffer_pool = nullptr;
 
     const Allocator *recv_buffer_allocator = &SwooleG.std_allocator;
@@ -1153,8 +1231,10 @@ class Server {
     bool set_document_root(const std::string &path);
     void add_static_handler_location(const std::string &);
     void add_static_handler_index_files(const std::string &);
-    bool select_static_handler(http_server::Request *request, Connection *conn);
+    bool select_static_handler(const http_server::Request *request, const Connection *conn);
+    bool apply_rewrite_rules(http_server::StaticHandler *handler);
     void add_http_compression_type(const std::string &type);
+    void add_rewrite_rule(const std::string &pattern, const std::string &replacement);
 
     int create();
     bool create_worker_pipes();
@@ -1167,9 +1247,11 @@ class Server {
     int add_worker(Worker *worker);
     ListenPort *add_port(SocketType type, const char *host, int port);
     int add_systemd_socket();
-    int add_hook(enum HookType type, const Callback &func, int push_back);
+    void add_hook(enum HookType type, const Callback &func, int push_back);
     bool add_command(const std::string &command, int accepted_process_types, const Command::Handler &func);
     Connection *add_connection(const ListenPort *ls, network::Socket *_socket, int server_fd);
+    const char *get_local_addr(Connection *conn);
+    const char *get_remote_addr(Connection *conn);
     void abort_connection(Reactor *reactor, const ListenPort *ls, network::Socket *_socket) const;
     void abort_worker(Worker *worker) const;
     void reset_worker_counter(Worker *worker) const;
@@ -1266,7 +1348,11 @@ class Server {
     }
 
     bool is_process_mode() const {
+#ifdef _WIN32
+        return false;
+#else
         return mode_ == MODE_PROCESS;
+#endif
     }
 
     bool is_base_mode() const {
@@ -1300,27 +1386,24 @@ class Server {
         return is_hash_dispatch_mode();
     }
 
-    bool if_require_packet_callback(ListenPort *port, bool isset) {
-#ifdef SW_USE_OPENSSL
+    bool if_require_packet_callback(const ListenPort *port, bool isset) const {
         return (port->is_dgram() && !port->ssl && !isset);
-#else
-        return (port->is_dgram() && !isset);
-#endif
     }
 
-    bool if_require_receive_callback(ListenPort *port, bool isset) {
-#ifdef SW_USE_OPENSSL
+    bool if_require_receive_callback(const ListenPort *port, bool isset) const {
         return (((port->is_dgram() && port->ssl) || port->is_stream()) && !isset);
-#else
-        return (port->is_stream() && !isset);
-#endif
     }
 
-    bool if_forward_message(const Session *session) {
+    bool if_forward_message(const Session *session) const {
         return session->reactor_id != swoole_get_worker_id();
     }
 
+    bool if_do_close_callback(Connection *conn) const {
+        return onClose != nullptr && sw_atomic_cmp_set(&conn->closed, 0, 1);
+    }
+
     Worker *get_worker(uint16_t worker_id) const;
+    Worker *get_worker_by_pid(pid_t worker_pid) const;
     bool kill_worker(int worker_id);
     void stop_async_worker(Worker *worker);
 
@@ -1349,7 +1432,7 @@ class Server {
     }
 
     bool is_created() const {
-        return factory != nullptr;
+        return factory_ != nullptr;
     }
 
     bool is_running() const {
@@ -1389,7 +1472,7 @@ class Server {
     }
 
     bool is_reactor_thread() {
-        return swoole_get_thread_type() == Server::THREAD_REACTOR;
+        return swoole_get_thread_type() == THREAD_REACTOR;
     }
 
     bool is_single_worker() const {
@@ -1421,17 +1504,15 @@ class Server {
     }
 
     bool is_healthy_connection(double now, const Connection *conn) const;
+    std::vector<SessionId> heartbeat(bool close_connection) const;
+    bool get_client_info(SessionId session_id, ClientInfoSnapshot &snapshot) const;
+    bool get_client_list(SessionId start_session_id, int find_count, std::vector<SessionId> &sessions) const;
 
-    static int is_dgram_event(uint8_t type) {
-        switch (type) {
-        case SW_SERVER_EVENT_RECV_DGRAM:
-            return true;
-        default:
-            return false;
-        }
+    static bool is_dgram_event(uint8_t type) {
+        return type == SW_SERVER_EVENT_RECV_DGRAM;
     }
 
-    static int is_stream_event(uint8_t type) {
+    static bool is_stream_event(uint8_t type) {
         switch (type) {
         case SW_SERVER_EVENT_RECV_DATA:
         case SW_SERVER_EVENT_SEND_DATA:
@@ -1467,16 +1548,14 @@ class Server {
 
     Connection *get_connection_verify(SessionId session_id) const {
         Connection *conn = get_connection_verify_no_ssl(session_id);
-#ifdef SW_USE_OPENSSL
         if (conn && conn->ssl && !conn->ssl_ready) {
             return nullptr;
         }
-#endif
         return conn;
     }
 
-    Connection *get_connection(int fd) const {
-        if ((uint32_t) fd > max_connection) {
+    Connection *get_connection(const int fd) const {
+        if (sw_unlikely(static_cast<uint32_t>(fd) >= max_connection)) {
             return nullptr;
         }
         return &connection_list[fd];
@@ -1485,11 +1564,9 @@ class Server {
     Connection *get_connection_for_iterator(int fd) const {
         Connection *conn = get_connection(fd);
         if (conn && conn->active && !conn->closed) {
-#ifdef SW_USE_OPENSSL
             if (conn->ssl && !conn->ssl_ready) {
                 return nullptr;
             }
-#endif
             return conn;
         }
         return nullptr;
@@ -1506,8 +1583,12 @@ class Server {
     void clear_timer();
     static void timer_callback(Timer *timer, TimerNode *tnode);
 
-    int create_user_workers();
+    bool create_event_workers();
+    bool create_task_workers();
+    bool create_user_workers();
+#ifndef _WIN32
     int start_manager_process();
+#endif
 
     void call_hook(enum HookType type, void *arg);
     void call_worker_start_callback(Worker *worker);
@@ -1527,13 +1608,13 @@ class Server {
 
     int send_to_connection(const SendData *) const;
     ssize_t send_to_worker_from_worker(const Worker *dst_worker, const void *buf, size_t len, int flags);
-    bool has_kernel_nobufs_error(SessionId session_id);
+    bool has_kernel_nobufs_error(SessionId session_id) const;
 
     ssize_t send_to_worker_from_worker(WorkerId id, const EventData *data, int flags) {
         return send_to_worker_from_worker(get_worker(id), data, data->size(), flags);
     }
 
-    ssize_t send_to_reactor_thread(const EventData *ev_data, size_t sendn, SessionId session_id);
+    ssize_t send_to_reactor_thread(const EventData *ev_data, size_t sendn, SessionId session_id) const;
 
     /**
      * Send data to session.
@@ -1617,6 +1698,9 @@ class Server {
 
     void disable_accept();
     int schedule_worker(int fd, SendData *data);
+#ifndef _WIN32
+    pid_t restart_worker_process(const ExitStatus &exit_status);
+#endif
 
     size_t get_connection_num() const {
         if (gs->connection_nums) {
@@ -1633,7 +1717,7 @@ class Server {
     static int wait_other_worker(ProcessPool *pool, const ExitStatus &exit_status);
     static void read_worker_message(ProcessPool *pool, EventData *msg);
 
-    void drain_worker_pipe();
+    void drain_worker_pipe() const;
     void clean_worker_connections(Worker *worker);
 
     /**
@@ -1651,7 +1735,7 @@ class Server {
      */
     bool signal_handler_shutdown();
     bool signal_handler_child_exit() const;
-    bool signal_handler_reload(bool reload_all_workers);
+    bool signal_handler_reload(bool reload_all_workers) const;
     bool signal_handler_read_message() const;
     bool signal_handler_reopen_logger() const;
 
@@ -1666,7 +1750,7 @@ class Server {
 
     int start_event_worker(Worker *worker);
 
-    const char *get_startup_error_message();
+    const char *get_startup_error_message() const;
 
   private:
     enum Mode mode_;
@@ -1677,6 +1761,8 @@ class Server {
      * http static file directory
      */
     std::string document_root;
+
+    std::shared_ptr<std::vector<http_server::RewriteRule>> rewrite_rules;
     std::mutex lock_;
     uint32_t max_connection = 0;
     TimerNode *enable_accept_timer = nullptr;
@@ -1690,25 +1776,34 @@ class Server {
      * Only used for temporarily saving pointers in add_worker()
      */
     std::vector<Worker *> user_worker_list;
+    std::unordered_map<uint16_t, network::Address> local_addr_v4_map;
+    std::unordered_map<uint16_t, network::Address> local_addr_v6_map;
 
-    int create_task_workers();
     int create_pipe_buffers();
     void release_pipe_buffers();
     void create_worker(Worker *worker);
     Factory *create_base_factory();
     Factory *create_thread_factory();
+#ifndef _WIN32
     Factory *create_process_factory();
+#endif
     int start_check();
     void check_port_type(const ListenPort *ls);
     void store_listen_socket();
+#ifndef _WIN32
     void store_pipe_fd(UnixSocket *p);
-    void destroy_base_factory() const;
+#endif
+    void destroy_base_factory();
     void destroy_thread_factory() const;
+#ifndef _WIN32
     void destroy_process_factory();
+#endif
     void destroy_worker(Worker *worker);
-    void destroy_task_workers() const;
+    void destroy_task_workers();
     int start_reactor_threads();
+#ifndef _WIN32
     int start_reactor_processes();
+#endif
     int start_worker_threads();
     int start_master_thread(Reactor *reactor);
     void start_heartbeat_thread();
@@ -1718,6 +1813,8 @@ class Server {
     void stop_master_thread();
     void join_heartbeat_thread();
     TimerCallback get_timeout_callback(ListenPort *port, Reactor *reactor, Connection *conn) const;
+    bool init_network_interface_addr_map();
+    uint16_t get_local_addr_index(network::Address *addr);
 
     int get_lowest_load_worker_id() const {
         uint32_t lowest_load_worker_id = 0;
@@ -1772,8 +1869,6 @@ class Server {
 }  // namespace swoole
 
 typedef swoole::Server swServer;
-typedef swoole::ListenPort swListenPort;
-typedef swoole::RecvData swRecvData;
 
 static inline swoole::Server *sw_server() {
     return SwooleG.server;

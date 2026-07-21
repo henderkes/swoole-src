@@ -51,7 +51,7 @@ ssize_t get_package_length(const Protocol *protocol, Socket *conn, PacketLength 
     int mul = 1;
     ssize_t length = 0;
     ssize_t variable_header_byte_count = 0;
-    while (1) {
+    while (true) {
         variable_header_byte_count++;
         byte = pl->buf[variable_header_byte_count];
         length += (byte & 127) * mul;
@@ -69,6 +69,14 @@ ssize_t get_package_length(const Protocol *protocol, Socket *conn, PacketLength 
         if (variable_header_byte_count >= recv_variable_header_size) {  // length not enough
             return SW_MQTT_RECV_LEN_AGAIN;
         }
+    }
+    if (sw_unlikely(length > SW_MQTT_MAX_PAYLOAD_SIZE)) {
+        swoole_error_log(SW_LOG_WARNING,
+                         SW_ERROR_PACKAGE_LENGTH_TOO_LARGE,
+                         "bad request, the remaining length %zd exceeds the MQTT limit %d",
+                         length,
+                         SW_MQTT_MAX_PAYLOAD_SIZE);
+        return SW_ERR;
     }
     // payload_length + variable_header_byte_count + length_offset(1)
     return length + variable_header_byte_count + 1;

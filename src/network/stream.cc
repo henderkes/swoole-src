@@ -14,8 +14,6 @@
  +----------------------------------------------------------------------+
  */
 
-#include "swoole.h"
-#include "swoole_api.h"
 #include "swoole_string.h"
 #include "swoole_socket.h"
 #include "swoole_protocol.h"
@@ -38,7 +36,7 @@ static void Stream_onConnect(Client *cli) {
     }
 }
 
-static void Stream_onError(const Client *cli) {
+static void Stream_onError(Client *cli) {
     auto *stream = static_cast<Stream *>(cli->object);
     stream->errCode = swoole_get_last_error();
 
@@ -56,7 +54,7 @@ static void Stream_onError(const Client *cli) {
     delete stream;
 }
 
-static void Stream_onReceive(const Client *cli, const char *data, uint32_t length) {
+static void Stream_onReceive(Client *cli, const char *data, size_t length) {
     auto *stream = static_cast<Stream *>(cli->object);
     if (length == 4) {
         cli->socket->close_wait = 1;
@@ -131,9 +129,7 @@ int Stream::send(const char *data, size_t length) {
         buffer = new String(swoole_size_align(length + 4, swoole_pagesize()));
         buffer->length = 4;
     }
-    if (buffer->append(data, length) < 0) {
-        return SW_ERR;
-    }
+    buffer->append(data, length);
     return SW_OK;
 }
 

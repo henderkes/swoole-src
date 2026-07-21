@@ -18,15 +18,20 @@
 #define SW_SOCKET_HOOK_H_
 
 #include <stdlib.h>
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
 #include <unistd.h>
 #include <sys/socket.h>
 #include <poll.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#include "swoole_coroutine_c_api.h"
+#include "swoole_coroutine_api.h"
 
 #define socket(domain, type, protocol) swoole_coroutine_socket(domain, type, protocol)
 #define send(sockfd, buf, len, flags) swoole_coroutine_send(sockfd, buf, len, flags)
@@ -35,6 +40,7 @@ extern "C" {
 #define recv(sockfd, buf, len, flags) swoole_coroutine_recv(sockfd, buf, len, flags)
 #define close(fd) swoole_coroutine_close(fd)
 #define connect(sockfd, addr, addrlen) swoole_coroutine_connect(sockfd, addr, addrlen)
+#define accept(sockfd, addr, addrlen) swoole_coroutine_accept(sockfd, addr, addrlen)
 #ifdef SW_HOOK_POLL_FAKE
 #define poll(fds, nfds, timeout) swoole_coroutine_poll_fake(fds, nfds, timeout)
 #else

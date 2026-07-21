@@ -17,13 +17,14 @@
  */
 
 #include "php_swoole_cxx.h"
+#ifndef _WIN32
 #include "php_swoole_process.h"
+#endif
 
 #include "swoole_server.h"
 
-#include "ext/spl/spl_array.h"
-
 BEGIN_EXTERN_C()
+#include "ext/spl/spl_array.h"
 #include "stubs/php_swoole_timer_arginfo.h"
 END_EXTERN_C()
 
@@ -69,9 +70,9 @@ void php_swoole_timer_minit(int module_number) {
     SW_INIT_CLASS_ENTRY_BASE(swoole_timer_iterator, "Swoole\\Timer\\Iterator", nullptr, nullptr, spl_ce_ArrayIterator);
 
     SW_FUNCTION_ALIAS(
-        &swoole_timer_ce->function_table, "after", CG(function_table), "swoole_timer_after", arginfo_swoole_timer_tick);
+        &swoole_timer_ce->function_table, "after", CG(function_table), "swoole_timer_after", arginfo_swoole_timer_after);
     SW_FUNCTION_ALIAS(
-        &swoole_timer_ce->function_table, "tick", CG(function_table), "swoole_timer_tick", arginfo_swoole_timer_after);
+        &swoole_timer_ce->function_table, "tick", CG(function_table), "swoole_timer_tick", arginfo_swoole_timer_tick);
     SW_FUNCTION_ALIAS(
         &swoole_timer_ce->function_table, "info", CG(function_table), "swoole_timer_info", arginfo_swoole_timer_info);
     SW_FUNCTION_ALIAS(
@@ -109,7 +110,7 @@ void php_swoole_timer_rshutdown() {
 }
 
 static void timer_dtor(TimerNode *tnode) {
-    Function *fci = (Function *) tnode->data;
+    auto *fci = static_cast<Function *>(tnode->data);
     sw_zend_fci_params_discard(&fci->fci);
     sw_zend_fci_cache_discard(&fci->fci_cache);
     efree(fci);
@@ -125,7 +126,7 @@ bool php_swoole_timer_clear_all() {
     }
 
     size_t num = sw_timer()->count(), index = 0;
-    TimerNode **list = (TimerNode **) emalloc(num * sizeof(TimerNode *));
+    auto **list = static_cast<TimerNode **>(emalloc(num * sizeof(TimerNode *)));
     for (auto &kv : sw_timer()->get_map()) {
         TimerNode *tnode = kv.second;
         if (tnode->type == TimerNode::TYPE_PHP) {
@@ -143,7 +144,7 @@ bool php_swoole_timer_clear_all() {
 }
 
 static void timer_callback(Timer *timer, TimerNode *tnode) {
-    Function *fci = (Function *) tnode->data;
+    auto *fci = static_cast<Function *>(tnode->data);
 
     if (UNEXPECTED(!fci->call(nullptr, php_swoole_is_enable_coroutine()))) {
         php_swoole_error(E_WARNING, "%s->onTimeout handler error", ZSTR_VAL(swoole_timer_ce->name));
@@ -151,6 +152,7 @@ static void timer_callback(Timer *timer, TimerNode *tnode) {
 }
 
 static bool timer_if_use_reactor() {
+#ifndef _WIN32
     auto server = sw_server();
     if (server) {
         return server->is_user_worker() || (server->is_task_worker() && server->task_enable_coroutine);
@@ -159,12 +161,13 @@ static bool timer_if_use_reactor() {
     if (process_pool) {
         return !process_pool->is_master();
     }
+#endif
     return true;
 }
 
 static void timer_add(INTERNAL_FUNCTION_PARAMETERS, bool persistent) {
     zend_long ms;
-    Function *fci = (Function *) ecalloc(1, sizeof(Function));
+    auto *fci = static_cast<Function *>(ecalloc(1, sizeof(Function)));
     TimerNode *tnode;
 
     ZEND_PARSE_PARAMETERS_START(2, -1)
@@ -180,7 +183,7 @@ static void timer_add(INTERNAL_FUNCTION_PARAMETERS, bool persistent) {
         RETURN_FALSE;
     }
 
-    if (UNEXPECTED(!sw_reactor() && timer_if_use_reactor())) {
+    if (UNEXPECTED(!sw_timer() && !sw_reactor() && timer_if_use_reactor())) {
         php_swoole_check_reactor();
     }
 
@@ -197,14 +200,13 @@ static void timer_add(INTERNAL_FUNCTION_PARAMETERS, bool persistent) {
     tnode->destructor = timer_dtor;
     if (persistent) {
         if (fci->fci.param_count > 0) {
-            uint32_t i;
-            zval *params = (zval *) ecalloc(fci->fci.param_count + 1, sizeof(zval));
-            for (i = 0; i < fci->fci.param_count; i++) {
+            auto params = static_cast<zval *>(ecalloc(fci->fci.param_count + 1, sizeof(zval)));
+            for (uint32_t i = 0; i < fci->fci.param_count; i++) {
                 ZVAL_COPY(&params[i + 1], &fci->fci.params[i]);
             }
             fci->fci.params = params;
         } else {
-            fci->fci.params = (zval *) emalloc(sizeof(zval));
+            fci->fci.params = static_cast<zval *>(emalloc(sizeof(zval)));
         }
         fci->fci.param_count += 1;
         ZVAL_LONG(fci->fci.params, tnode->id);
@@ -224,48 +226,45 @@ static PHP_FUNCTION(swoole_timer_tick) {
 }
 
 static PHP_FUNCTION(swoole_timer_exists) {
-    if (UNEXPECTED(!SwooleTG.timer)) {
+    if (UNEXPECTED(!swoole_timer_is_available())) {
         RETURN_FALSE;
-    } else {
-        zend_long id;
-        TimerNode *tnode;
-
-        ZEND_PARSE_PARAMETERS_START(1, 1)
-        Z_PARAM_LONG(id)
-        ZEND_PARSE_PARAMETERS_END_EX(RETURN_FALSE);
-
-        tnode = swoole_timer_get(id);
-        RETURN_BOOL(tnode && !tnode->removed);
     }
+    zend_long id;
+
+    ZEND_PARSE_PARAMETERS_START(1, 1)
+    Z_PARAM_LONG(id)
+    ZEND_PARSE_PARAMETERS_END_EX(RETURN_FALSE);
+
+    auto *tnode = swoole_timer_get(id);
+    RETURN_BOOL(tnode && !tnode->removed);
 }
 
 static PHP_FUNCTION(swoole_timer_info) {
-    if (UNEXPECTED(!SwooleTG.timer)) {
+    if (UNEXPECTED(!swoole_timer_is_available())) {
         RETURN_FALSE;
-    } else {
-        zend_long id;
-        TimerNode *tnode;
-
-        ZEND_PARSE_PARAMETERS_START(1, 1)
-        Z_PARAM_LONG(id)
-        ZEND_PARSE_PARAMETERS_END_EX(RETURN_FALSE);
-
-        tnode = swoole_timer_get(id);
-        if (UNEXPECTED(!tnode)) {
-            RETURN_NULL();
-        }
-        array_init(return_value);
-        add_assoc_long(return_value, "exec_msec", tnode->exec_msec);
-        add_assoc_long(return_value, "exec_count", tnode->exec_count);
-        add_assoc_long(return_value, "interval", tnode->interval);
-        add_assoc_long(return_value, "round", tnode->round);
-        add_assoc_bool(return_value, "removed", tnode->removed);
     }
+
+    zend_long id;
+
+    ZEND_PARSE_PARAMETERS_START(1, 1)
+    Z_PARAM_LONG(id)
+    ZEND_PARSE_PARAMETERS_END_EX(RETURN_FALSE);
+
+    auto *tnode = swoole_timer_get(id);
+    if (UNEXPECTED(!tnode)) {
+        RETURN_NULL();
+    }
+    array_init(return_value);
+    add_assoc_long(return_value, "exec_msec", tnode->exec_msec);
+    add_assoc_long(return_value, "exec_count", tnode->exec_count);
+    add_assoc_long(return_value, "interval", tnode->interval);
+    add_assoc_long(return_value, "round", tnode->round);
+    add_assoc_bool(return_value, "removed", tnode->removed);
 }
 
 static PHP_FUNCTION(swoole_timer_stats) {
     array_init(return_value);
-    if (SwooleTG.timer) {
+    if (swoole_timer_is_available()) {
         add_assoc_bool(return_value, "initialized", 1);
         add_assoc_long(return_value, "num", SwooleTG.timer->count());
         add_assoc_long(return_value, "round", SwooleTG.timer->get_round());

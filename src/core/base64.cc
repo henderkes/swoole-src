@@ -61,6 +61,11 @@ static signed char base64de[] = {
 // clang-format on
 
 size_t base64_encode(const unsigned char *in, size_t inlen, char *out) {
+    if (inlen == 0) {
+        out[0] = '\0';
+        return 0;
+    }
+
     size_t i, j;
 
     for (i = j = 0; i < inlen; i++) {
@@ -94,9 +99,9 @@ size_t base64_encode(const unsigned char *in, size_t inlen, char *out) {
 }
 
 size_t base64_decode(const char *in, size_t inlen, char *out) {
-    size_t i, j;
+    size_t j;
 
-    for (i = j = 0; i < inlen; i++) {
+    for (size_t i = j = 0; i < inlen; i++) {
         int c;
         int s = i % 4; /* from 8/gcd(6, 8) */
 

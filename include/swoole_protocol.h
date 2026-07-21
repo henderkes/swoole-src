@@ -17,11 +17,11 @@
 
 #pragma once
 
-#include "swoole.h"
-#include "swoole_c_api.h"
 #include "swoole_socket.h"
 
+#ifndef _WIN32
 #include <netdb.h>
+#endif
 
 namespace swoole {
 struct SendData {
@@ -46,6 +46,21 @@ struct PacketLength {
     const char *buf;
     uint32_t buf_size;
     uint32_t header_len;
+};
+
+struct WebSocketSettings {
+    std::string protocol;           // with `Sec-WebSocket-Protocol` HTTP Header
+    bool in_server;                 // server or client
+    bool mask = true;               // enable websocket mask
+    bool open_ping_frame = false;   // handle websocket ping frame by user
+    bool open_pong_frame = false;   // handle websocket pong frame by user
+    bool open_close_frame = false;  // handle websocket close frame by user
+    /**
+     * The default value is false, which means that websocket frame data compression is not enabled.
+     * If supported by `zlib` or other compression libraries, the client can accept compressed data
+     * (depending on whether the `Sec-Websocket-Extensions` header contains `permessage-deflate`)
+     */
+    bool compression = false;
 };
 
 struct Protocol {
@@ -78,9 +93,9 @@ struct Protocol {
     LengthFunc get_package_length;
     uint8_t (*get_package_length_size)(network::Socket *);
 
-    int recv_with_eof_protocol(network::Socket *socket, String *buffer);
-    int recv_with_length_protocol(network::Socket *socket, String *buffer);
-    int recv_split_by_eof(network::Socket *socket, String *buffer);
+    int recv_with_eof_protocol(network::Socket *socket, String *buffer) const;
+    int recv_with_length_protocol(network::Socket *socket, String *buffer) const;
+    int recv_split_by_eof(network::Socket *socket, String *buffer) const;
 
     static ssize_t default_length_func(const Protocol *protocol, network::Socket *socket, PacketLength *pl);
 };
@@ -92,6 +107,9 @@ struct Protocol {
 #define SW_BYTE_ORDER _BYTE_ORDER
 #elif defined(BYTE_ORDER)
 #define SW_BYTE_ORDER BYTE_ORDER
+#elif defined(_WIN32)
+// Windows on x86/x64/ARM is always little-endian
+#define SW_BYTE_ORDER 1234
 #else
 #error "Unable to determine machine byte order"
 #endif
@@ -102,6 +120,8 @@ struct Protocol {
 #define SW_LITTLE_ENDIAN _LITTLE_ENDIAN
 #elif defined(LITTLE_ENDIAN)
 #define SW_LITTLE_ENDIAN LITTLE_ENDIAN
+#elif defined(_WIN32)
+#define SW_LITTLE_ENDIAN 1234
 #else
 #error "No LITTLE_ENDIAN macro"
 #endif
@@ -125,8 +145,8 @@ uint64_t swoole_hton64(uint64_t value);
 uint64_t swoole_ntoh64(uint64_t value);
 
 void swoole_dump_ascii(const char *data, size_t size);
-void swoole_dump_bin(const char *data, char type, size_t size);
-void swoole_dump_hex(const char *data, size_t outlen);
+void swoole_dump_bin(const uchar *data, char type, size_t size);
+void swoole_dump_hex(const uchar *data, size_t outlen);
 
 char *swoole_dec2hex(ulong_t value, int base);
 ulong_t swoole_hex2dec(const char *hex, size_t *parsed_bytes);

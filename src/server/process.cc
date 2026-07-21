@@ -137,7 +137,8 @@ pid_t Factory::spawn_event_worker(Worker *worker) const {
     }
 
     if (server_->is_base_mode()) {
-        server_->get_event_worker_pool()->main_loop(server_->get_event_worker_pool(), worker);
+        auto pool = server_->get_event_worker_pool();
+        pool->main_loop(pool, worker);
     } else {
         server_->start_event_worker(worker);
     }
@@ -415,7 +416,7 @@ _close:
         return false;
     }
 
-    if (server_->onClose != nullptr && !conn->closed) {
+    if (server_->if_do_close_callback(conn)) {
         info.fd = session_id;
         if (conn->close_actively) {
             info.reactor_id = -1;
@@ -427,7 +428,6 @@ _close:
         server_->onClose(server_, &info);
         conn->closing = 0;
     }
-    conn->closed = 1;
     conn->close_errno = 0;
     return finish(&_send);
 }

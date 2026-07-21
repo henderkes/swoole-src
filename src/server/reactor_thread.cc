@@ -33,7 +33,6 @@ static int ReactorThread_onPacketReceived(Reactor *reactor, Event *event);
 static int ReactorThread_onClose(Reactor *reactor, Event *event);
 static void ReactorThread_resume_data_receiving(Timer *timer, TimerNode *tnode);
 
-#ifdef SW_USE_OPENSSL
 static inline ReturnCode ReactorThread_verify_ssl_state(Reactor *reactor, ListenPort *port, Socket *_socket) {
     auto serv = static_cast<Server *>(reactor->ptr);
     if (!_socket->ssl || _socket->ssl_state == SW_SSL_STATE_READY) {
@@ -60,7 +59,7 @@ static inline ReturnCode ReactorThread_verify_ssl_state(Reactor *reactor, Listen
                 task.info.reactor_id = reactor->id;
                 task.info.len = sw_tg_buffer()->length;
                 task.data = sw_tg_buffer()->str;
-                serv->factory->dispatch(&task);
+                serv->factory_->dispatch(&task);
                 goto _delay_receive;
             } else {
                 return SW_ERROR;
@@ -80,7 +79,6 @@ _delay_receive:
 
     return SW_READY;
 }
-#endif
 
 /**
  * for udp
@@ -159,7 +157,7 @@ _do_recvfrom:
     task.info.len = sizeof(*pkt) + ret;
     task.data = reinterpret_cast<char *>(pkt);
 
-    if (!serv->factory->dispatch(&task)) {
+    if (!serv->factory_->dispatch(&task)) {
         return SW_ERR;
     } else {
         goto _do_recvfrom;
@@ -176,6 +174,12 @@ int Server::close_connection(Reactor *reactor, Socket *socket) {
 
     if (conn->timer) {
         swoole_timer_del(conn->timer);
+        conn->timer = nullptr;
+    }
+
+    if (conn->websocket_buffer) {
+        delete conn->websocket_buffer;
+        conn->websocket_buffer = nullptr;
     }
 
     if (!socket->removed && reactor->del(socket) < 0) {
@@ -195,7 +199,6 @@ int Server::close_connection(Reactor *reactor, Socket *socket) {
 
     swoole_trace("Close Event.fd=%d|from=%d", socket->fd, reactor->id);
 
-#ifdef SW_USE_OPENSSL
     if (socket->ssl) {
         conn->socket->ssl_quiet_shutdown = conn->peer_closed;
         conn->socket->ssl_close();
@@ -207,7 +210,6 @@ int Server::close_connection(Reactor *reactor, Socket *socket) {
         delete session;
     }
 #endif
-#endif
 
     // free the reception memory buffer
     if (socket->recv_buffer) {
@@ -218,9 +220,9 @@ int Server::close_connection(Reactor *reactor, Socket *socket) {
     if (port->open_http_protocol && conn->object) {
         port->destroy_http_request(conn);
     }
+
     if (port->open_redis_protocol && conn->object) {
         sw_free(conn->object);
-        conn->object = nullptr;
     }
 
 #ifdef SW_USE_SOCKET_LINGER
@@ -254,7 +256,11 @@ int Server::close_connection(Reactor *reactor, Socket *socket) {
     }
     serv->unlock();
 
-    *conn = {};
+    conn->active = 0;
+    conn->closed = 1;
+    conn->socket = nullptr;
+    conn->object = nullptr;
+
     return Reactor::_close(reactor, socket);
 }
 
@@ -280,23 +286,22 @@ static int ReactorThread_onClose(Reactor *reactor, Event *event) {
     if (conn == nullptr || conn->active == 0) {
         return SW_ERR;
     } else if (serv->disable_notify) {
-        Server::close_connection(reactor, socket);
-        return SW_OK;
+        return Server::close_connection(reactor, socket);
     } else if (reactor->del(socket) == 0) {
         if (conn->close_queued) {
-            Server::close_connection(reactor, socket);
-            return SW_OK;
-        } else {
+            return Server::close_connection(reactor, socket);
+        } else if (socket->close_notified == 0) {
             /**
              * peer_closed indicates that the client has closed the connection
              * and the connection is no longer available.
              */
             conn->peer_closed = 1;
-            return serv->factory->notify(&notify_ev);
+            socket->close_notified = 1;
+            return serv->factory_->notify(&notify_ev);
         }
-    } else {
-        return SW_ERR;
+        return SW_OK;
     }
+    return SW_ERR;
 }
 
 void ReactorThread::shutdown(Reactor *reactor) {
@@ -368,7 +373,6 @@ int ReactorThread::close_connection(Reactor *reactor, SessionId session_id) {
         return Server::close_connection(reactor, conn->socket);
     }
 
-#ifdef SW_USE_OPENSSL
     /**
      * SSL connections that have not completed the handshake,
      * do not need to notify the workers, just close
@@ -376,7 +380,6 @@ int ReactorThread::close_connection(Reactor *reactor, SessionId session_id) {
     if (conn->ssl && !conn->ssl_ready) {
         return Server::close_connection(reactor, conn->socket);
     }
-#endif
     conn->close_force = 1;
     Event _ev = {};
     _ev.fd = conn->fd;
@@ -400,32 +403,55 @@ static int ReactorThread_onPipeRead(Reactor *reactor, Event *ev) {
         if (n <= 0) {
             return SW_OK;
         }
-        if (resp->info.type == SW_SERVER_EVENT_INCOMING) {
+        switch (resp->info.type) {
+        case SW_SERVER_EVENT_INCOMING: {
             Connection *conn = serv->get_connection_verify_no_ssl(resp->info.fd);
             if (conn && serv->connection_incoming(reactor, conn) < 0) {
                 reactor->close(reactor, conn->socket);
             }
-        } else if (resp->info.type == SW_SERVER_EVENT_COMMAND_REQUEST) {
+            break;
+        }
+        case SW_SERVER_EVENT_COMMAND_REQUEST: {
             serv->call_command_handler(thread->message_bus, thread->id, thread->pipe_command);
-        } else if (resp->info.type == SW_SERVER_EVENT_COMMAND_RESPONSE) {
+            break;
+        }
+        case SW_SERVER_EVENT_COMMAND_RESPONSE: {
             auto packet = thread->message_bus.get_packet();
             serv->call_command_callback(resp->info.fd, std::string(packet.data, packet.length));
-        } else if (resp->info.type == SW_SERVER_EVENT_SHUTDOWN) {
+            break;
+        }
+        case SW_SERVER_EVENT_SHUTDOWN: {
             thread->shutdown(reactor);
-        } else if (resp->info.type == SW_SERVER_EVENT_FINISH) {
+            break;
+        }
+        case SW_SERVER_EVENT_SHUTDOWN_SIGNAL: {
+            swoole_kill(getpid(), SIGTERM);
+            break;
+        }
+        case SW_SERVER_EVENT_FINISH: {
             serv->onFinish(serv, reinterpret_cast<EventData *>(resp));
-        } else if (resp->info.type == SW_SERVER_EVENT_PIPE_MESSAGE) {
+            break;
+        }
+        case SW_SERVER_EVENT_PIPE_MESSAGE: {
             serv->onPipeMessage(serv, reinterpret_cast<EventData *>(resp));
-        } else if (resp->info.type == SW_SERVER_EVENT_CLOSE_FORCE) {
+            break;
+        }
+        case SW_SERVER_EVENT_CLOSE_FORCE: {
             thread->close_connection(reactor, resp->info.fd);
-        } else if (resp->info.type == SW_SERVER_EVENT_CLOSE_FORWARD) {
-            serv->factory->end(resp->info.fd, Server::CLOSE_ACTIVELY);
-        } else {
+            break;
+        }
+        case SW_SERVER_EVENT_CLOSE_FORWARD: {
+            serv->factory_->end(resp->info.fd, Server::CLOSE_ACTIVELY);
+            break;
+        }
+        default: {
             PacketPtr packet = thread->message_bus.get_packet();
             _send.info = resp->info;
             _send.info.len = packet.length;
             _send.data = packet.data;
             serv->send_to_connection(&_send);
+            break;
+        }
         }
         thread->message_bus.pop();
     }
@@ -517,7 +543,6 @@ static int ReactorThread_onRead(Reactor *reactor, Event *event) {
         return SW_OK;
     }
     ListenPort *port = serv->get_port_by_fd(event->fd);
-#ifdef SW_USE_OPENSSL
 #ifdef SW_SUPPORT_DTLS
     if (port->is_dtls()) {
         dtls::Buffer *buffer = static_cast<dtls::Buffer *>(sw_malloc(sizeof(*buffer) + SW_BUFFER_SIZE_UDP));
@@ -549,7 +574,6 @@ static int ReactorThread_onRead(Reactor *reactor, Event *event) {
     default:
         abort();
     }
-#endif
 
     conn->last_recv_time = microtime();
     long last_recv_bytes = event->socket->total_recv_bytes;
@@ -600,11 +624,9 @@ static int ReactorThread_onWrite(Reactor *reactor, Event *ev) {
                      conn->close_force);
 
     if (conn->close_notify) {
-#ifdef SW_USE_OPENSSL
         if (socket->ssl && socket->ssl_state != SW_SSL_STATE_READY) {
             return Server::close_connection(reactor, socket);
         }
-#endif
         serv->notify(conn, SW_SERVER_EVENT_CLOSE);
         conn->close_notify = 0;
         return SW_OK;
@@ -848,6 +870,7 @@ void Server::reactor_thread_main_loop(Server *serv, int reactor_id) {
 
     Reactor *reactor = sw_reactor();
     if (thread->init(serv, reactor, reactor_id) < 0) {
+        swoole_event_free();
         return;
     }
 
@@ -913,7 +936,7 @@ int Server::dispatch_task(const Protocol *proto, Socket *_socket, const RecvData
                          conn->recv_queued_bytes);
     }
 
-    if (!serv->factory->dispatch(&task)) {
+    if (!serv->factory_->dispatch(&task)) {
         if (rdata->info.len > 0) {
             sw_atomic_fetch_sub(&conn->recv_queued_bytes, rdata->info.len);
         }
@@ -935,10 +958,6 @@ void Server::join_heartbeat_thread() {
      */
     if (heartbeat_thread.joinable()) {
         swoole_trace_log(SW_TRACE_SERVER, "terminate heartbeat thread");
-        if (pthread_cancel(heartbeat_thread.native_handle()) > 0) {
-            swoole_sys_warning("pthread_cancel(%ld) failed", (long) heartbeat_thread.native_handle());
-        }
-        // wait thread
         heartbeat_thread.join();
     }
 }
@@ -960,14 +979,7 @@ void Server::join_reactor_thread() {
         if (thread->notify_pipe) {
             DataHead ev = {};
             ev.type = SW_SERVER_EVENT_SHUTDOWN;
-            if (thread->notify_pipe->send_sync((void *) &ev, sizeof(ev)) < 0) {
-                goto _cancel;
-            }
-        } else {
-        _cancel:
-            if (pthread_cancel(thread->thread.native_handle()) > 0) {
-                swoole_sys_warning("pthread_cancel(%ld) failed", (long) thread->thread.native_handle());
-            }
+            thread->notify_pipe->send_sync((void *) &ev, sizeof(ev));
         }
         thread->thread.join();
     }

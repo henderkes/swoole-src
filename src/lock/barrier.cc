@@ -14,7 +14,6 @@
   +----------------------------------------------------------------------+
 */
 
-#include "swoole.h"
 #include "swoole_lock.h"
 
 namespace swoole {
@@ -24,6 +23,7 @@ namespace swoole {
 void Barrier::init(bool shared, int count) {
 #ifdef SW_USE_PTHREAD_BARRIER
     if (shared) {
+        pthread_barrierattr_init(&barrier_attr_);
         pthread_barrierattr_setpshared(&barrier_attr_, PTHREAD_PROCESS_SHARED);
         pthread_barrier_init(&barrier_, &barrier_attr_, count);
     } else {
@@ -45,7 +45,7 @@ void Barrier::wait() {
         if (barrier_ == count_) {
             break;
         }
-        usleep(BARRIER_USEC);
+        sw_usleep(BARRIER_USEC);
         sw_atomic_memory_barrier();
     }
 #endif

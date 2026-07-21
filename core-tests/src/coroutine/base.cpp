@@ -138,7 +138,7 @@ TEST(coroutine_base, get_current_cid) {
         auto co = Coroutine::get_current();
         auto actual = co->get_cid();
         ASSERT_EQ(actual, Coroutine::get_current_cid());
-        ASSERT_EQ(actual, swoole_coroutine_get_current_id());
+        ASSERT_EQ(actual, swoole_coroutine_get_id());
     });
 }
 
@@ -329,18 +329,14 @@ TEST(coroutine_base, bailout) {
 
 TEST(coroutine_base, undefined_behavior) {
     int status;
-    status = test::spawn_exec_and_wait([]() {
-        test::coroutine::run([](void *) {
-            swoole_fork(0);
-        });
-    });
+    status = test::spawn_exec_and_wait([]() { test::coroutine::run([](void *) { swoole_fork(0); }); });
     ASSERT_EQ(1, WEXITSTATUS(status));
 
     status = test::spawn_exec_and_wait([]() {
         std::atomic<int> handle_count(0);
         AsyncEvent event = {};
         event.object = &handle_count;
-        event.callback = [](AsyncEvent *event) {  };
+        event.callback = [](AsyncEvent *event) {};
         event.handler = [](AsyncEvent *event) { ++(*static_cast<std::atomic<int> *>(event->object)); };
 
         swoole_event_init(0);
@@ -351,4 +347,16 @@ TEST(coroutine_base, undefined_behavior) {
     ASSERT_EQ(1, WEXITSTATUS(status));
 
     ASSERT_EQ(0, swoole_fork(SW_FORK_PRECHECK));
+}
+
+TEST(coroutine_base, c_api) {
+    int code = 0x9501;
+    auto c1 = swoole_coroutine_create(
+        [](void *_arg) {
+            ASSERT_EQ(*(int *) _arg, 0x9501);
+            swoole_coroutine_create([](void *_arg) { swoole_coroutine_usleep(100000); }, nullptr);
+        },
+        &code);
+
+    ASSERT_GE(c1, 1);
 }

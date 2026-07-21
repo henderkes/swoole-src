@@ -20,16 +20,13 @@
 #pragma once
 
 #include "swoole_coroutine.h"
-#include "swoole_coroutine_socket.h"
 #include "swoole_coroutine_system.h"
+
 #include "zend_vm.h"
 #include "zend_closures.h"
 
-#if PHP_VERSION_ID >= 80100
-#define SWOOLE_COROUTINE_MOCK_FIBER_CONTEXT 1
 #include "zend_fibers.h"
 #include "zend_observer.h"
-#endif
 
 #include <stack>
 #include <thread>
@@ -64,26 +61,31 @@ struct PHPContext {
     zend_class_entry *exception_class;
     zend_object *exception;
     zend_output_globals *output_ptr;
-#if PHP_VERSION_ID < 80100
-    /* for array_walk non-reentrancy */
-    zend::Function *array_walk_fci;
-#endif
-    /* for error control `@` */
-    bool in_silence;
+    /*
+     * for var serialize/unserialize,
+     * coroutine switching may occur in the __sleep/__wakeup magic method of the object
+     */
+    unsigned serialize_lock;
+    struct {
+        struct php_serialize_data *data;
+        unsigned level;
+    } serialize;
+    struct {
+        struct php_unserialize_data *data;
+        unsigned level;
+    } unserialize;
     bool enable_scheduler;
-    int ori_error_reporting;
-    int tmp_error_reporting;
+    int error_reporting;
     Coroutine *co;
     zend_fcall_info fci;
     zend_fcall_info_cache fci_cache;
     zval return_value;
-#ifdef SWOOLE_COROUTINE_MOCK_FIBER_CONTEXT
     zend_fiber_context *fiber_context;
-    bool fiber_init_notified;
-#endif
+    zend_fiber_context *current_fiber_context;
+    zend_fiber *active_fiber;
 #ifdef ZEND_CHECK_STACK_LIMIT
-	void *stack_base;
-	void *stack_limit;
+    void *stack_base;
+    void *stack_limit;
 #endif
     std::stack<zend::Function *> *defer_tasks;
     SwapCallback *on_yield;
@@ -92,6 +94,7 @@ struct PHPContext {
     long pcid;
     zend_object *context;
     int64_t last_msec;
+    size_t switch_count;
 };
 
 class PHPCoroutine {
@@ -113,37 +116,39 @@ class PHPCoroutine {
     static SW_THREAD_LOCAL zend_array *options;
 
     enum HookType {
-        HOOK_NONE              = 0,
-        HOOK_TCP               = 1u << 1,
-        HOOK_UDP               = 1u << 2,
-        HOOK_UNIX              = 1u << 3,
-        HOOK_UDG               = 1u << 4,
-        HOOK_SSL               = 1u << 5,
-        HOOK_TLS               = 1u << 6,
-        HOOK_STREAM_FUNCTION   = 1u << 7,
-        HOOK_FILE              = 1u << 8,
-        HOOK_SLEEP             = 1u << 9,
-        HOOK_PROC              = 1u << 10,
-        HOOK_CURL              = 1u << 11,
-        HOOK_NATIVE_CURL       = 1u << 12,
-        HOOK_BLOCKING_FUNCTION = 1u << 13,
-        HOOK_SOCKETS           = 1u << 14,
-        HOOK_STDIO             = 1u << 15,
-        HOOK_PDO_PGSQL         = 1u << 16,
-        HOOK_PDO_ODBC          = 1u << 17,
-        HOOK_PDO_ORACLE        = 1u << 18,
-        HOOK_PDO_SQLITE        = 1u << 19,
+        HOOK_NONE = 0,
+        HOOK_TCP = 1u << 1,
+        HOOK_UDP = 1u << 2,
+        HOOK_UNIX = 1u << 3,
+        HOOK_UDG = 1u << 4,
+        HOOK_SSL = 1u << 5,
+        HOOK_TLS = 1u << 6,
+        HOOK_STREAM_FUNCTION = 1u << 7,
+        HOOK_FILE = 1u << 8,
+        HOOK_SLEEP = 1u << 9,
+        HOOK_PROC = 1u << 10,
+        HOOK_CURL = 1u << 11,
+        HOOK_NATIVE_CURL = 1u << 12,
+        HOOK_SOCKETS = 1u << 14,
+        HOOK_STDIO = 1u << 15,
+        HOOK_PDO_PGSQL = 1u << 16,
+        HOOK_PDO_ODBC = 1u << 17,
+        HOOK_PDO_ORACLE = 1u << 18,
+        HOOK_PDO_SQLITE = 1u << 19,
+        HOOK_PDO_FIREBIRD = 1u << 20,
+        HOOK_NET_FUNCTION = 1u << 21,
+        HOOK_MONGODB = 1u << 22,
 #ifdef SW_USE_CURL
-        HOOK_ALL               = 0x7fffffff ^ HOOK_CURL,
+        HOOK_ALL = 0x7fffffff & ~HOOK_CURL & ~HOOK_MONGODB,
 #else
-        HOOK_ALL               = 0x7fffffff ^ HOOK_NATIVE_CURL,
+        HOOK_ALL = 0x7fffffff & ~HOOK_NATIVE_CURL & ~HOOK_MONGODB,
 #endif
     };
 
     static const uint8_t MAX_EXEC_MSEC = 10;
     static void shutdown();
     static long create(zend_fcall_info_cache *fci_cache, uint32_t argc, zval *argv, zval *callable);
-    static PHPContext *create_context(Args *args);
+    static PHPContext *create_context(const Args *args);
     static void defer(zend::Function *fci);
     static void deadlock_check();
     static bool enable_hook(uint32_t flags);
@@ -253,10 +258,9 @@ class PHPCoroutine {
 
     static inline void init_main_context() {
         main_context.co = nullptr;
-#ifdef SWOOLE_COROUTINE_MOCK_FIBER_CONTEXT
         main_context.fiber_context = EG(main_fiber_context);
-        main_context.fiber_init_notified = true;
-#endif
+        main_context.current_fiber_context = EG(current_fiber_context);
+        main_context.active_fiber = EG(active_fiber);
         save_context(&main_context);
     }
 
@@ -279,6 +283,8 @@ class PHPCoroutine {
     static void restore_vm_stack(PHPContext *ctx);
     static void save_og(PHPContext *ctx);
     static void restore_og(PHPContext *ctx);
+    static void save_bg(PHPContext *ctx);
+    static void restore_bg(PHPContext *ctx);
     static void save_context(PHPContext *ctx);
     static void restore_context(PHPContext *ctx);
     static void destroy_context(PHPContext *ctx);
@@ -288,18 +294,13 @@ class PHPCoroutine {
     static void on_resume(void *arg);
     static void on_close(void *arg);
     static void main_func(void *arg);
-#ifdef SWOOLE_COROUTINE_MOCK_FIBER_CONTEXT
-    static zend_fiber_status get_fiber_status(PHPContext *ctx);
     static void fiber_context_init(PHPContext *ctx);
-    static void fiber_context_try_init(PHPContext *ctx);
-    static void fiber_context_destroy(PHPContext *ctx);
-    static void fiber_context_try_destroy(PHPContext *ctx);
-    static void fiber_context_switch_notify(PHPContext *from, PHPContext *to);
-    static void fiber_context_switch_try_notify(PHPContext *from, PHPContext *to);
-#endif
+    static void fiber_context_try_destroy(const PHPContext *ctx, PHPContext *origin_ctx);
+    static void fiber_context_switch_notify(const PHPContext *from, PHPContext *to);
+    static void fiber_context_switch_try_notify(const PHPContext *from, PHPContext *to);
 #ifdef ZEND_CHECK_STACK_LIMIT
-    static void* stack_limit(PHPContext *ctx);
-    static void* stack_base(PHPContext *ctx);
+    static void *stack_limit(PHPContext *ctx);
+    static void *stack_base(PHPContext *ctx);
 #endif
     static void interrupt_thread_start();
     static void record_last_msec(PHPContext *ctx) {

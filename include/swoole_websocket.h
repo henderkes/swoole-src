@@ -27,9 +27,12 @@
 #define SW_WEBSOCKET_EXT16_LENGTH 0x7E
 #define SW_WEBSOCKET_EXT64_LENGTH 0x7F
 #define SW_WEBSOCKET_CLOSE_CODE_LEN 2
-#define SW_WEBSOCKET_CLOSE_REASON_MAX_LEN 125
+#define SW_WEBSOCKET_CONTROL_FRAME_PAYLOAD_MAX_LEN 125
+#define SW_WEBSOCKET_CLOSE_REASON_MAX_LEN \
+    (SW_WEBSOCKET_CONTROL_FRAME_PAYLOAD_MAX_LEN - SW_WEBSOCKET_CLOSE_CODE_LEN)
 #define SW_WEBSOCKET_OPCODE_MAX swoole::websocket::OPCODE_PONG
-#define SW_WEBSOCKET_MESSAGE_HEADER_SIZE (SW_WEBSOCKET_HEADER_LEN + SW_WEBSOCKET_MASK_LEN + sizeof(uint64_t))
+#define SW_WEBSOCKET_FRAME_HEADER_SIZE (SW_WEBSOCKET_HEADER_LEN + SW_WEBSOCKET_MASK_LEN + sizeof(uint64_t))
+#define SW_WEBSOCKET_DEFAULT_PAYLOAD_SIZE 1024
 
 namespace swoole {
 namespace websocket {
@@ -40,6 +43,7 @@ enum Status {
     STATUS_HANDSHAKE = 2,
     STATUS_ACTIVE = 3,
     STATUS_CLOSING = 4,
+    STATUS_HANDSHAKE_FAILED = 5,
 };
 
 enum Flag {
@@ -75,6 +79,30 @@ struct Frame {
     uint16_t header_length;
     size_t payload_length;
     char *payload;
+
+    uchar get_flags() const {
+        uchar flags = 0;
+        if (header.FIN) {
+            flags |= FLAG_FIN;
+        }
+        if (header.RSV1) {
+            flags |= FLAG_RSV1;
+        }
+        if (header.RSV2) {
+            flags |= FLAG_RSV2;
+        }
+        if (header.RSV3) {
+            flags |= FLAG_RSV3;
+        }
+        if (header.MASK) {
+            flags |= FLAG_MASK;
+        }
+        return flags;
+    }
+
+    bool compressed() const {
+        return header.RSV1;
+    }
 };
 
 #define WEBSOCKET_VERSION 13
@@ -106,24 +134,20 @@ enum CloseReason {
     CLOSE_TLS = 1015,
 };
 
-static inline uchar get_flags(const Frame *frame) {
-    uchar flags = 0;
-    if (frame->header.FIN) {
-        flags |= FLAG_FIN;
-    }
-    if (frame->header.RSV1) {
-        flags |= FLAG_RSV1;
-    }
-    if (frame->header.RSV2) {
-        flags |= FLAG_RSV2;
-    }
-    if (frame->header.RSV3) {
-        flags |= FLAG_RSV3;
-    }
-    if (frame->header.MASK) {
-        flags |= FLAG_MASK;
-    }
-    return flags;
+static inline uint16_t parse_close_code(const char *payload) {
+    return (static_cast<uint16_t>(static_cast<unsigned char>(payload[0])) << 8) |
+           static_cast<unsigned char>(payload[1]);
+}
+
+static inline bool is_control_frame(uchar opcode) {
+    return opcode == OPCODE_CLOSE || opcode == OPCODE_PING || opcode == OPCODE_PONG;
+}
+
+static inline uint16_t get_ext_flags(uchar opcode, uchar flags) {
+    uint16_t ext_flags = opcode;
+    ext_flags = ext_flags << 8;
+    ext_flags += flags;
+    return ext_flags;
 }
 
 static inline uchar set_flags(uchar fin, uchar mask, uchar rsv1, uchar rsv2, uchar rsv3) {
@@ -146,22 +170,20 @@ static inline uchar set_flags(uchar fin, uchar mask, uchar rsv1, uchar rsv2, uch
     return flags;
 }
 
-bool encode(String *buffer, const char *data, size_t length, char opcode, uint8_t flags);
+bool encode(String *buffer, const char *data, size_t length, uint8_t opcode, uint8_t flags);
+bool parse_frame(Frame *frame, const char *data, size_t length);
 bool decode(Frame *frame, char *data, size_t length);
 void mask(char *data, size_t len, const char *mask_key);
-int pack_close_frame(String *buffer, int code, const char *reason, size_t length, uint8_t flags);
-void print_frame(Frame *frame);
+bool pack_close_frame(String *buffer, int code, const char *reason, size_t length, uint8_t flags);
+void print_frame(const Frame *frame);
 
 static inline bool decode(Frame *frame, const String *str) {
     return decode(frame, str->str, str->length);
 }
 
 static inline void parse_ext_flags(uint16_t ext_flags, uchar *opcode, uchar *flags) {
-    char frame_header[2];
-    memcpy(frame_header, &ext_flags, sizeof(frame_header));
-    // frame info has already decoded in websocket::dispatch_frame
-    *flags = frame_header[0];
-    *opcode = frame_header[1];
+    *opcode = (uchar) (ext_flags >> 8);
+    *flags = (uchar) (ext_flags & 0xFF);
 }
 
 ssize_t get_package_length(const Protocol *protocol, network::Socket *conn, PacketLength *pl);

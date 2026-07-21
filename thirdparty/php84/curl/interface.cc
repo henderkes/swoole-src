@@ -22,6 +22,7 @@ using namespace swoole;
 
 SW_EXTERN_C_BEGIN
 #define ZEND_INCLUDE_FULL_WINDOWS_HEADERS
+#define SW_CURL_COROUTINE_FILE 1
 #include "swoole_curl_interface.h"
 #include "curl_arginfo.h"
 
@@ -41,6 +42,7 @@ SW_EXTERN_C_BEGIN
 #define HttpPost curl_httppost
 #endif
 
+#if PHP_VERSION_ID < 80500
 /* {{{ cruft for thread safe SSL crypto locks */
 #if defined(ZTS) && defined(HAVE_CURL_OLD_OPENSSL)
 #if defined(HAVE_OPENSSL_CRYPTO_H)
@@ -53,6 +55,7 @@ SW_EXTERN_C_BEGIN
 #endif
 #endif /* ZTS && HAVE_CURL_OLD_OPENSSL */
 /* }}} */
+#endif
 
 #include "zend_smart_str.h"
 #include "ext/standard/info.h"
@@ -66,6 +69,7 @@ SW_EXTERN_C_BEGIN
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 #endif
 
+#if PHP_VERSION_ID < 80500
 #ifdef PHP_CURL_NEED_OPENSSL_TSL /* {{{ */
 static MUTEX_T *php_curl_openssl_tsl = NULL;
 
@@ -84,6 +88,7 @@ static ZEND_ATTRIBUTE_UNUSED unsigned long php_curl_ssl_id(void) {
 }
 #endif
 /* }}} */
+#endif
 
 static zend_class_entry *swoole_native_curl_exception_ce;
 static zend_object_handlers swoole_native_curl_exception_handlers;
@@ -210,10 +215,8 @@ void swoole_curl_verify_handlers(php_curl *ch, bool reporterror) /* {{{ */
 /* }}} */
 
 /* CurlHandle class */
-static const zend_function_entry swoole_coroutine_curl_handle_methods[] = {ZEND_FE_END};
-
-zend_class_entry *swoole_coroutine_curl_handle_ce;
 static zend_object_handlers swoole_coroutine_curl_handle_handlers;
+static const zend_object_handlers *php_curl_object_handlers;
 
 static zend_object *swoole_curl_create_object(zend_class_entry *class_type);
 static void swoole_curl_free_obj(zend_object *object);
@@ -228,11 +231,14 @@ void swoole_native_curl_minit(int module_number) {
         return;
     }
 
+    swoole::curl::minit();
+
+#if PHP_VERSION_ID < 80500
 #ifdef PHP_CURL_NEED_OPENSSL_TSL
     if (!CRYPTO_get_id_callback()) {
         int i, c = CRYPTO_num_locks();
 
-        php_curl_openssl_tsl = malloc(c * sizeof(MUTEX_T));
+        php_curl_openssl_tsl = (MUTEX_T *) malloc(c * sizeof(MUTEX_T));
         if (!php_curl_openssl_tsl) {
             return;
         }
@@ -245,9 +251,11 @@ void swoole_native_curl_minit(int module_number) {
         CRYPTO_set_locking_callback(php_curl_ssl_lock);
     }
 #endif
+#endif
 
-    swoole_coroutine_curl_handle_ce = curl_ce;
+    swoole_coroutine_curl_handle_ce = php_curl_ce;
     swoole_coroutine_curl_handle_ce->create_object = swoole_curl_create_object;
+    php_curl_object_handlers = php_curl_ce->default_object_handlers;
     swoole_coroutine_curl_handle_ce->default_object_handlers = &swoole_coroutine_curl_handle_handlers;
 
     memcpy(&swoole_coroutine_curl_handle_handlers, &std_object_handlers, sizeof(zend_object_handlers));
@@ -297,7 +305,7 @@ static zend_object *swoole_curl_clone_obj(zend_object *object) {
     zend_object *clone_object;
     php_curl *clone_ch;
 
-    clone_object = swoole_curl_create_object(curl_ce);
+    clone_object = swoole_curl_create_object(php_curl_ce);
     clone_ch = curl_from_obj(clone_object);
     swoole_curl_init_handle(clone_ch);
 
@@ -383,7 +391,13 @@ static HashTable *swoole_curl_get_gc(zend_object *object, zval **table, int *n) 
 
     zend_get_gc_buffer_use(gc_buffer, table, n);
 
+#if PHP_VERSION_ID >= 80500
+    /* CurlHandle can never have properties as it's final and has strict-properties on.
+     * Avoid building a hash table. */
+    return NULL;
+#else
     return zend_std_get_properties(object);
+#endif
 }
 
 zend_result swoole_curl_cast_object(zend_object *obj, zval *result, int type) {
@@ -435,7 +449,7 @@ static size_t fn_write(char *data, size_t size, size_t nmemb, void *ctx) {
         if (!Z_ISUNDEF(retval)) {
             swoole_curl_verify_handlers(ch, /* reporterror */ true);
             /* TODO Check callback returns an int or something castable to int */
-            length = zval_get_long(&retval);
+            length = swoole_curl_get_long(&retval);
         }
 
         zval_ptr_dtor(&argv[0]);
@@ -467,7 +481,7 @@ static int fn_fnmatch(void *ctx, const char *pattern, const char *string) {
     if (!Z_ISUNDEF(retval)) {
         swoole_curl_verify_handlers(ch, /* reporterror */ true);
         /* TODO Check callback returns an int or something castable to int */
-        rval = zval_get_long(&retval);
+        rval = swoole_curl_get_long(&retval);
     }
     zval_ptr_dtor(&argv[0]);
     zval_ptr_dtor(&argv[1]);
@@ -477,9 +491,9 @@ static int fn_fnmatch(void *ctx, const char *pattern, const char *string) {
 /* }}} */
 
 /* {{{ curl_progress */
-static size_t fn_progress(void *clientp, double dltotal, double dlnow, double ultotal, double ulnow) {
+static int fn_progress(void *clientp, double dltotal, double dlnow, double ultotal, double ulnow) {
     php_curl *ch = (php_curl *) clientp;
-    size_t rval = 0;
+    int rval = 0;
 
 #if PHP_CURL_DEBUG
     fprintf(stderr, "curl_progress() called\n");
@@ -509,7 +523,7 @@ static size_t fn_progress(void *clientp, double dltotal, double dlnow, double ul
     if (!Z_ISUNDEF(retval)) {
         swoole_curl_verify_handlers(ch, /* reporterror */ true);
         /* TODO Check callback returns an int or something castable to int */
-        if (0 != zval_get_long(&retval)) {
+        if (0 != swoole_curl_get_long(&retval)) {
             rval = 1;
         }
     }
@@ -520,9 +534,9 @@ static size_t fn_progress(void *clientp, double dltotal, double dlnow, double ul
 /* }}} */
 
 /* {{{ curl_xferinfo */
-static size_t fn_xferinfo(void *clientp, curl_off_t dltotal, curl_off_t dlnow, curl_off_t ultotal, curl_off_t ulnow) {
+static int fn_xferinfo(void *clientp, curl_off_t dltotal, curl_off_t dlnow, curl_off_t ultotal, curl_off_t ulnow) {
     php_curl *ch = (php_curl *) clientp;
-    size_t rval = 0;
+    int rval = 0;
 
 #if PHP_CURL_DEBUG
     fprintf(stderr, "curl_xferinfo() called\n");
@@ -552,7 +566,7 @@ static size_t fn_xferinfo(void *clientp, curl_off_t dltotal, curl_off_t dlnow, c
     if (!Z_ISUNDEF(retval)) {
         swoole_curl_verify_handlers(ch, /* reporterror */ true);
         /* TODO Check callback returns an int or something castable to int */
-        if (0 != zval_get_long(&retval)) {
+        if (0 != swoole_curl_get_long(&retval)) {
             rval = 1;
         }
     }
@@ -661,6 +675,7 @@ static int fn_ssh_hostkeyfunction(void *clientp, int keytype, const char *key, s
             zend_throw_error(
                 NULL,
                 "The CURLOPT_SSH_HOSTKEYFUNCTION callback must return either CURLKHMATCH_OK or CURLKHMATCH_MISMATCH");
+            zval_ptr_dtor(&retval);
         }
     }
 
@@ -674,7 +689,7 @@ static int fn_ssh_hostkeyfunction(void *clientp, int keytype, const char *key, s
 static size_t fn_read(char *data, size_t size, size_t nmemb, void *ctx) {
     php_curl *ch = (php_curl *) ctx;
     php_curl_read *read_handler = ch->handlers.read;
-    int length = 0;
+    size_t length = 0;
 
     switch (read_handler->method) {
     case PHP_CURL_DIRECT:
@@ -753,7 +768,7 @@ static size_t fn_write_header(char *data, size_t size, size_t nmemb, void *ctx) 
         if (!Z_ISUNDEF(retval)) {
             // TODO: Check for valid int type for return value
             swoole_curl_verify_handlers(ch, /* reporterror */ true);
-            length = zval_get_long(&retval);
+            length = swoole_curl_get_long(&retval);
         }
         zval_ptr_dtor(&argv[0]);
         zval_ptr_dtor(&argv[1]);
@@ -841,120 +856,6 @@ static void curl_free_slist(zval *el) {
 }
 /* }}} */
 
-/* {{{ Return cURL version information. */
-PHP_FUNCTION(swoole_native_curl_version) {
-    curl_version_info_data *d;
-
-    ZEND_PARSE_PARAMETERS_NONE();
-
-    d = curl_version_info(CURLVERSION_NOW);
-    if (d == NULL) {
-        RETURN_FALSE;
-    }
-
-    array_init(return_value);
-
-    CAAL("version_number", d->version_num);
-    CAAL("age", d->age);
-    CAAL("features", d->features);
-    /* Add an array of features */
-    {
-        struct feat {
-            const char *name;
-            int bitmask;
-        };
-
-        unsigned int i;
-        zval feature_list;
-        array_init(&feature_list);
-
-        /* Sync this list with PHP_MINFO_FUNCTION(curl) as well */
-        static const struct feat feats[] = {
-            {"AsynchDNS", CURL_VERSION_ASYNCHDNS},
-            {"CharConv", CURL_VERSION_CONV},
-            {"Debug", CURL_VERSION_DEBUG},
-            {"GSS-Negotiate", CURL_VERSION_GSSNEGOTIATE},
-            {"IDN", CURL_VERSION_IDN},
-            {"IPv6", CURL_VERSION_IPV6},
-            {"krb4", CURL_VERSION_KERBEROS4},
-            {"Largefile", CURL_VERSION_LARGEFILE},
-            {"libz", CURL_VERSION_LIBZ},
-            {"NTLM", CURL_VERSION_NTLM},
-            {"NTLMWB", CURL_VERSION_NTLM_WB},
-            {"SPNEGO", CURL_VERSION_SPNEGO},
-            {"SSL", CURL_VERSION_SSL},
-            {"SSPI", CURL_VERSION_SSPI},
-            {"TLS-SRP", CURL_VERSION_TLSAUTH_SRP},
-            {"HTTP2", CURL_VERSION_HTTP2},
-            {"GSSAPI", CURL_VERSION_GSSAPI},
-            {"KERBEROS5", CURL_VERSION_KERBEROS5},
-            {"UNIX_SOCKETS", CURL_VERSION_UNIX_SOCKETS},
-            {"PSL", CURL_VERSION_PSL},
-            {"HTTPS_PROXY", CURL_VERSION_HTTPS_PROXY},
-            {"MULTI_SSL", CURL_VERSION_MULTI_SSL},
-            {"BROTLI", CURL_VERSION_BROTLI},
-#if LIBCURL_VERSION_NUM >= 0x074001 /* Available since 7.64.1 */
-            {"ALTSVC", CURL_VERSION_ALTSVC},
-#endif
-#if LIBCURL_VERSION_NUM >= 0x074200 /* Available since 7.66.0 */
-            {"HTTP3", CURL_VERSION_HTTP3},
-#endif
-#if LIBCURL_VERSION_NUM >= 0x074800 /* Available since 7.72.0 */
-            {"UNICODE", CURL_VERSION_UNICODE},
-            {"ZSTD", CURL_VERSION_ZSTD},
-#endif
-#if LIBCURL_VERSION_NUM >= 0x074a00 /* Available since 7.74.0 */
-            {"HSTS", CURL_VERSION_HSTS},
-#endif
-#if LIBCURL_VERSION_NUM >= 0x074c00 /* Available since 7.76.0 */
-            {"GSASL", CURL_VERSION_GSASL},
-#endif
-        };
-
-        for (i = 0; i < sizeof(feats) / sizeof(feats[0]); i++) {
-            if (feats[i].name) {
-                add_assoc_bool(&feature_list, feats[i].name, d->features & feats[i].bitmask ? true : false);
-            }
-        }
-
-        CAAZ("feature_list", &feature_list);
-    }
-    CAAL("ssl_version_number", d->ssl_version_num);
-    CAAS("version", d->version);
-    CAAS("host", d->host);
-    CAAS("ssl_version", d->ssl_version);
-    CAAS("libz_version", d->libz_version);
-    /* Add an array of protocols */
-    {
-        char **p = (char **) d->protocols;
-        zval protocol_list;
-
-        array_init(&protocol_list);
-
-        while (*p != NULL) {
-            add_next_index_string(&protocol_list, *p);
-            p++;
-        }
-        CAAZ("protocols", &protocol_list);
-    }
-    if (d->age >= 1) {
-        CAAS("ares", d->ares);
-        CAAL("ares_num", d->ares_num);
-    }
-    if (d->age >= 2) {
-        CAAS("libidn", d->libidn);
-    }
-    if (d->age >= 3) {
-        CAAL("iconv_ver_num", d->iconv_ver_num);
-        CAAS("libssh_version", d->libssh_version);
-    }
-    if (d->age >= 4) {
-        CAAL("brotli_ver_num", d->brotli_ver_num);
-        CAAS("brotli_version", d->brotli_version);
-    }
-}
-/* }}} */
-
 php_curl *swoole_curl_init_handle_into_zval(zval *curl) {
     php_curl *ch;
 
@@ -988,9 +889,12 @@ void swoole_curl_init_handle(php_curl *ch) {
 
     zend_llist_init(&ch->to_free->post, sizeof(struct HttpPost *), (llist_dtor_func_t) curl_free_post, 0);
     zend_llist_init(&ch->to_free->stream, sizeof(struct mime_data_cb_arg *), (llist_dtor_func_t) curl_free_cb_arg, 0);
-
+#if PHP_VERSION_ID >= 80500
+    zend_hash_init(&ch->to_free->slist, 4, NULL, curl_free_slist, 0);
+#else
     ch->to_free->slist = (HashTable *) emalloc(sizeof(HashTable));
     zend_hash_init(ch->to_free->slist, 4, NULL, curl_free_slist, 0);
+#endif
     ZVAL_UNDEF(&ch->postfields);
 }
 
@@ -1008,7 +912,6 @@ static void create_certinfo(struct curl_certinfo *ci, zval *listcode) {
 
             array_init(&certhash);
             for (slist = ci->certinfo[i]; slist; slist = slist->next) {
-                int len;
                 char s[64];
                 char *tmp;
                 strncpy(s, slist->data, sizeof(s));
@@ -1016,7 +919,7 @@ static void create_certinfo(struct curl_certinfo *ci, zval *listcode) {
                 tmp = (char *) memchr(s, ':', sizeof(s));
                 if (tmp) {
                     *tmp = '\0';
-                    len = strlen(s);
+                    size_t len = strlen(s);
                     add_assoc_string(&certhash, s, &slist->data[len + 1]);
                 } else {
                     php_error_docref(NULL, E_WARNING, "Could not extract hash key from certificate info");
@@ -1033,8 +936,8 @@ static void create_certinfo(struct curl_certinfo *ci, zval *listcode) {
 static void _php_curl_set_default_options(php_curl *ch) {
     char *cainfo;
 
-    curl_easy_setopt(ch->cp, CURLOPT_NOPROGRESS, 1);
-    curl_easy_setopt(ch->cp, CURLOPT_VERBOSE, 0);
+    curl_easy_setopt(ch->cp, CURLOPT_NOPROGRESS, 1L);
+    curl_easy_setopt(ch->cp, CURLOPT_VERBOSE, 0L);
     curl_easy_setopt(ch->cp, CURLOPT_ERRORBUFFER, ch->err.str);
     curl_easy_setopt(ch->cp, CURLOPT_WRITEFUNCTION, fn_write);
     curl_easy_setopt(ch->cp, CURLOPT_FILE, (void *) ch);
@@ -1042,8 +945,8 @@ static void _php_curl_set_default_options(php_curl *ch) {
     curl_easy_setopt(ch->cp, CURLOPT_INFILE, (void *) ch);
     curl_easy_setopt(ch->cp, CURLOPT_HEADERFUNCTION, fn_write_header);
     curl_easy_setopt(ch->cp, CURLOPT_WRITEHEADER, (void *) ch);
-    curl_easy_setopt(ch->cp, CURLOPT_DNS_CACHE_TIMEOUT, 120);
-    curl_easy_setopt(ch->cp, CURLOPT_MAXREDIRS, 20); /* prevent infinite redirects */
+    curl_easy_setopt(ch->cp, CURLOPT_DNS_CACHE_TIMEOUT, 120L);
+    curl_easy_setopt(ch->cp, CURLOPT_MAXREDIRS, 20L); /* prevent infinite redirects */
 
     cainfo = INI_STR("openssl.cafile");
     if (!(cainfo && cainfo[0] != '\0')) {
@@ -1054,7 +957,7 @@ static void _php_curl_set_default_options(php_curl *ch) {
     }
 
 #ifdef ZTS
-    curl_easy_setopt(ch->cp, CURLOPT_NOSIGNAL, 1);
+    curl_easy_setopt(ch->cp, CURLOPT_NOSIGNAL, 1L);
 #endif
 }
 /* }}} */
@@ -1157,7 +1060,9 @@ void swoole_setup_easy_copy_handlers(php_curl *ch, php_curl *source) {
 
     ZVAL_COPY(&ch->private_data, &source->private_data);
 
+#if PHP_VERSION_ID < 80500
     efree(ch->to_free->slist);
+#endif
     efree(ch->to_free);
     ch->to_free = source->to_free;
     efree(ch->clone);
@@ -1165,6 +1070,17 @@ void swoole_setup_easy_copy_handlers(php_curl *ch, php_curl *source) {
 
     /* Keep track of cloned copies to avoid invoking curl destructors for every clone */
     (*source->clone)++;
+}
+
+zend_long swoole_curl_get_long(zval *zv)
+{
+    if (EXPECTED(Z_TYPE_P(zv) == IS_LONG)) {
+        return Z_LVAL_P(zv);
+    } else {
+        zend_long ret = zval_get_long(zv);
+        zval_ptr_dtor(zv);
+        return ret;
+    }
 }
 
 static size_t read_cb(char *buffer, size_t size, size_t nitems, void *arg) /* {{{ */
@@ -1222,7 +1138,6 @@ static inline CURLcode add_simple_field(curl_mime *mime, zend_string *string_key
     part = curl_mime_addpart(mime);
     if (part == NULL) {
         zend_tmp_string_release(tmp_postval);
-        zend_string_release_ex(string_key, 0);
         return CURLE_OUT_OF_MEMORY;
     }
     if ((form_error = curl_mime_name(part, ZSTR_VAL(string_key))) != CURLE_OK ||
@@ -1263,18 +1178,17 @@ static inline zend_result build_mime_structure_from_hash(php_curl *ch, zval *zpo
         }
 
         ZVAL_DEREF(current);
-        if (Z_TYPE_P(current) == IS_OBJECT && instanceof_function(Z_OBJCE_P(current), curl_CURLFile_class)) {
+        if (Z_TYPE_P(current) == IS_OBJECT && instanceof_function(Z_OBJCE_P(current), php_curl_CURLFile_ce)) {
             /* new-style file upload */
             zval *prop, rv;
             char *type = NULL, *filename = NULL;
             struct mime_data_cb_arg *cb_arg;
-            php_stream *stream;
             php_stream_statbuf ssb;
             size_t filesize = -1;
             curl_seek_callback seekfunc = seek_cb;
 
             prop = zend_read_property_ex(
-                curl_CURLFile_class, Z_OBJ_P(current), ZSTR_KNOWN(ZEND_STR_NAME), /* silent */ false, &rv);
+                php_curl_CURLFile_ce, Z_OBJ_P(current), ZSTR_KNOWN(ZEND_STR_NAME), /* silent */ false, &rv);
             ZVAL_DEREF(prop);
             if (Z_TYPE_P(prop) != IS_STRING) {
                 php_error_docref(NULL, E_WARNING, "Invalid filename for key %s", ZSTR_VAL(string_key));
@@ -1282,16 +1196,16 @@ static inline zend_result build_mime_structure_from_hash(php_curl *ch, zval *zpo
                 postval = Z_STR_P(prop);
 
                 if (php_check_open_basedir(ZSTR_VAL(postval))) {
-                    return FAILURE;
+                    goto out_string;
                 }
 
-                prop = zend_read_property(curl_CURLFile_class, Z_OBJ_P(current), "mime", sizeof("mime") - 1, 0, &rv);
+                prop = zend_read_property(php_curl_CURLFile_ce, Z_OBJ_P(current), "mime", sizeof("mime") - 1, 0, &rv);
                 ZVAL_DEREF(prop);
                 if (Z_TYPE_P(prop) == IS_STRING && Z_STRLEN_P(prop) > 0) {
                     type = Z_STRVAL_P(prop);
                 }
                 prop = zend_read_property(
-                    curl_CURLFile_class, Z_OBJ_P(current), "postname", sizeof("postname") - 1, 0, &rv);
+                    php_curl_CURLFile_ce, Z_OBJ_P(current), "postname", sizeof("postname") - 1, 0, &rv);
                 ZVAL_DEREF(prop);
                 if (Z_TYPE_P(prop) == IS_STRING && Z_STRLEN_P(prop) > 0) {
                     filename = Z_STRVAL_P(prop);
@@ -1300,6 +1214,7 @@ static inline zend_result build_mime_structure_from_hash(php_curl *ch, zval *zpo
                 zval_ptr_dtor(&ch->postfields);
                 ZVAL_COPY(&ch->postfields, zpostfields);
 
+                php_stream *stream;
                 if ((stream = php_stream_open_wrapper(ZSTR_VAL(postval), "rb", STREAM_MUST_SEEK, NULL))) {
                     if (!stream->readfilters.head && !php_stream_stat(stream, &ssb)) {
                         filesize = ssb.sb.st_size;
@@ -1308,15 +1223,18 @@ static inline zend_result build_mime_structure_from_hash(php_curl *ch, zval *zpo
                     seekfunc = NULL;
                 }
 
+                part = curl_mime_addpart(mime);
+                if (part == NULL) {
+                    if (stream) {
+                        php_stream_close(stream);
+                    }
+                    goto out_string;
+                }
+
                 cb_arg = (struct mime_data_cb_arg *) emalloc(sizeof *cb_arg);
                 cb_arg->filename = zend_string_copy(postval);
                 cb_arg->stream = stream;
 
-                part = curl_mime_addpart(mime);
-                if (part == NULL) {
-                    zend_string_release_ex(string_key, 0);
-                    return FAILURE;
-                }
                 if ((form_error = curl_mime_name(part, ZSTR_VAL(string_key))) != CURLE_OK ||
                     (form_error = curl_mime_data_cb(part, filesize, read_cb, seekfunc, free_cb, cb_arg)) != CURLE_OK ||
                     (form_error = curl_mime_filename(part, filename ? filename : ZSTR_VAL(postval))) != CURLE_OK ||
@@ -1330,36 +1248,33 @@ static inline zend_result build_mime_structure_from_hash(php_curl *ch, zval *zpo
             continue;
         }
 
-        if (Z_TYPE_P(current) == IS_OBJECT && instanceof_function(Z_OBJCE_P(current), curl_CURLStringFile_class)) {
+        if (Z_TYPE_P(current) == IS_OBJECT && instanceof_function(Z_OBJCE_P(current), php_curl_CURLStringFile_ce)) {
             /* new-style file upload from string */
             zval *prop, rv;
             char *type = NULL, *filename = NULL;
 
             prop = zend_read_property(
-                curl_CURLStringFile_class, Z_OBJ_P(current), "postname", sizeof("postname") - 1, 0, &rv);
+                php_curl_CURLStringFile_ce, Z_OBJ_P(current), "postname", sizeof("postname") - 1, 0, &rv);
             if (EG(exception)) {
-                zend_string_release_ex(string_key, 0);
-                return FAILURE;
+                goto out_string;
             }
             ZVAL_DEREF(prop);
             ZEND_ASSERT(Z_TYPE_P(prop) == IS_STRING);
 
             filename = Z_STRVAL_P(prop);
 
-            prop = zend_read_property(curl_CURLStringFile_class, Z_OBJ_P(current), "mime", sizeof("mime") - 1, 0, &rv);
+            prop = zend_read_property(php_curl_CURLStringFile_ce, Z_OBJ_P(current), "mime", sizeof("mime") - 1, 0, &rv);
             if (EG(exception)) {
-                zend_string_release_ex(string_key, 0);
-                return FAILURE;
+                goto out_string;
             }
             ZVAL_DEREF(prop);
             ZEND_ASSERT(Z_TYPE_P(prop) == IS_STRING);
 
             type = Z_STRVAL_P(prop);
 
-            prop = zend_read_property(curl_CURLStringFile_class, Z_OBJ_P(current), "data", sizeof("data") - 1, 0, &rv);
+            prop = zend_read_property(php_curl_CURLStringFile_ce, Z_OBJ_P(current), "data", sizeof("data") - 1, 0, &rv);
             if (EG(exception)) {
-                zend_string_release_ex(string_key, 0);
-                return FAILURE;
+                goto out_string;
             }
             ZVAL_DEREF(prop);
             ZEND_ASSERT(Z_TYPE_P(prop) == IS_STRING);
@@ -1371,8 +1286,7 @@ static inline zend_result build_mime_structure_from_hash(php_curl *ch, zval *zpo
 
             part = curl_mime_addpart(mime);
             if (part == NULL) {
-                zend_string_release_ex(string_key, 0);
-                return FAILURE;
+                goto out_string;
             }
             if ((form_error = curl_mime_name(part, ZSTR_VAL(string_key))) != CURLE_OK ||
                 (form_error = curl_mime_data(part, ZSTR_VAL(postval), ZSTR_LEN(postval))) != CURLE_OK ||
@@ -1388,7 +1302,7 @@ static inline zend_result build_mime_structure_from_hash(php_curl *ch, zval *zpo
         if (Z_TYPE_P(current) == IS_ARRAY) {
             zval *current_element;
 
-            ZEND_HASH_FOREACH_VAL(HASH_OF(current), current_element) {
+            ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(current), current_element) {
                 add_simple_field(mime, string_key, current_element);
             }
             ZEND_HASH_FOREACH_END();
@@ -1405,7 +1319,7 @@ static inline zend_result build_mime_structure_from_hash(php_curl *ch, zval *zpo
 
     SAVE_CURL_ERROR(ch, error);
     if (error != CURLE_OK) {
-        return FAILURE;
+        goto out_mime;
     }
 
     if ((*ch->clone) == 1) {
@@ -1416,6 +1330,12 @@ static inline zend_result build_mime_structure_from_hash(php_curl *ch, zval *zpo
 
     SAVE_CURL_ERROR(ch, error);
     return error == CURLE_OK ? SUCCESS : FAILURE;
+
+out_string:
+    zend_string_release_ex(string_key, false);
+out_mime:
+    curl_mime_free(mime);
+    return FAILURE;
 }
 /* }}} */
 
@@ -1432,7 +1352,18 @@ PHP_FUNCTION(swoole_native_curl_copy_handle) {
         RETURN_FALSE;
     }
 
-    RETURN_OBJ(swoole_curl_clone_obj(Z_OBJ_P(zid)));
+    zend_object *new_object = swoole_curl_clone_obj(Z_OBJ_P(zid));
+#if PHP_VERSION_ID >= 80500
+    if (EG(exception)) {
+        if (new_object != NULL) {
+            OBJ_RELEASE(new_object);
+        }
+        zend_clear_exception();
+        php_error_docref(NULL, E_WARNING, "Cannot duplicate cURL handle");
+        RETURN_FALSE;
+    }
+#endif
+    RETURN_OBJ(new_object);
 }
 /* }}} */
 
@@ -1522,7 +1453,7 @@ static zend_result _php_curl_setopt(php_curl *ch, zend_long option, zval *zvalue
         if (lval == 1) {
             php_error_docref(
                 NULL, E_NOTICE, "CURLOPT_SSL_VERIFYHOST no longer accepts the value 1, value 2 will be used instead");
-            error = curl_easy_setopt(ch->cp, (CURLoption) option, 2);
+            error = curl_easy_setopt(ch->cp, (CURLoption) option, 2L);
             break;
         }
         ZEND_FALLTHROUGH;
@@ -1674,6 +1605,9 @@ static zend_result _php_curl_setopt(php_curl *ch, zend_long option, zval *zvalue
 #if LIBCURL_VERSION_NUM >= 0x080900 /* Available since 8.9.0 */
     case CURLOPT_TCP_KEEPCNT:
 #endif
+#if PHP_VERSION_ID >= 80500
+    case CURLOPT_FOLLOWLOCATION:
+#endif
         lval = zval_get_long(zvalue);
         if ((option == CURLOPT_PROTOCOLS || option == CURLOPT_REDIR_PROTOCOLS) &&
             (PG(open_basedir) && *PG(open_basedir)) && (lval & CURLPROTO_FILE)) {
@@ -1706,14 +1640,11 @@ static zend_result _php_curl_setopt(php_curl *ch, zend_long option, zval *zvalue
     case CURLOPT_SSLKEYTYPE:
     case CURLOPT_SSL_CIPHER_LIST:
     case CURLOPT_USERAGENT:
-    case CURLOPT_USERPWD:
     case CURLOPT_COOKIELIST:
     case CURLOPT_FTP_ALTERNATIVE_TO_USER:
     case CURLOPT_SSH_HOST_PUBLIC_KEY_MD5:
-    case CURLOPT_PASSWORD:
     case CURLOPT_PROXYPASSWORD:
     case CURLOPT_PROXYUSERNAME:
-    case CURLOPT_USERNAME:
     case CURLOPT_NOPROXY:
     case CURLOPT_SOCKS5_GSSAPI_SERVICE:
     case CURLOPT_MAIL_FROM:
@@ -1776,7 +1707,9 @@ static zend_result _php_curl_setopt(php_curl *ch, zend_long option, zval *zvalue
 #if LIBCURL_VERSION_NUM >= 0x075500 /* Available since 7.85.0 */
         if ((option == CURLOPT_PROTOCOLS_STR || option == CURLOPT_REDIR_PROTOCOLS_STR) &&
             (PG(open_basedir) && *PG(open_basedir)) &&
-            php_memnistr(ZSTR_VAL(str), "file", sizeof("file") - 1, ZSTR_VAL(str) + ZSTR_LEN(str)) != NULL) {
+            (php_memnistr(ZSTR_VAL(str), "file", sizeof("file") - 1, ZSTR_VAL(str) + ZSTR_LEN(str)) != NULL ||
+             php_memnistr(ZSTR_VAL(str), "all", sizeof("all") - 1, ZSTR_VAL(str) + ZSTR_LEN(str)) != NULL)) {
+            zend_tmp_string_release(tmp_str);
             php_error_docref(NULL, E_WARNING, "The FILE protocol cannot be activated when an open_basedir is set");
             return FAILURE;
         }
@@ -1804,7 +1737,17 @@ static zend_result _php_curl_setopt(php_curl *ch, zend_long option, zval *zvalue
 #if LIBCURL_VERSION_NUM >= 0x074a00 /* Available since 7.74.0 */
     case CURLOPT_HSTS:
 #endif
-    case CURLOPT_KRBLEVEL: {
+    case CURLOPT_KRBLEVEL:
+    // Authorization header would be implictly set
+    // with an empty string thus we explictly set the option
+    // to null to avoid this unwarranted side effect
+    case CURLOPT_USERPWD:
+    case CURLOPT_USERNAME:
+    case CURLOPT_PASSWORD:
+#if LIBCURL_VERSION_NUM >= 0x080e00 && PHP_VERSION_ID >= 80500 /* Available since 8.14.0 */
+    case CURLOPT_SSL_SIGNATURE_ALGORITHMS:
+#endif
+    {
         if (Z_ISNULL_P(zvalue)) {
             error = curl_easy_setopt(ch->cp, (CURLoption) option, NULL);
         } else {
@@ -1990,21 +1933,31 @@ static zend_result _php_curl_setopt(php_curl *ch, zend_long option, zval *zvalue
         ZEND_HASH_FOREACH_VAL(ph, current) {
             ZVAL_DEREF(current);
             val = zval_get_tmp_string(current, &tmp_val);
-            slist = curl_slist_append(slist, ZSTR_VAL(val));
+            struct curl_slist *new_slist = curl_slist_append(slist, ZSTR_VAL(val));
             zend_tmp_string_release(tmp_val);
-            if (!slist) {
+            if (!new_slist) {
+                curl_slist_free_all(slist);
                 php_error_docref(NULL, E_WARNING, "Could not build curl_slist");
                 return FAILURE;
             }
+            slist = new_slist;
         }
         ZEND_HASH_FOREACH_END();
 
         if (slist) {
+#if PHP_VERSION_ID >= 80500
+            if ((*ch->clone) == 1) {
+                zend_hash_index_update_ptr(&ch->to_free->slist, option, slist);
+            } else {
+                zend_hash_next_index_insert_ptr(&ch->to_free->slist, slist);
+            }
+#else
             if ((*ch->clone) == 1) {
                 zend_hash_index_update_ptr(ch->to_free->slist, option, slist);
             } else {
                 zend_hash_next_index_insert_ptr(ch->to_free->slist, slist);
             }
+#endif
         }
 
         error = curl_easy_setopt(ch->cp, (CURLoption) option, slist);
@@ -2017,18 +1970,20 @@ static zend_result _php_curl_setopt(php_curl *ch, zend_long option, zval *zvalue
         /* Do nothing, just backward compatibility */
         break;
 
+#if PHP_VERSION_ID < 80500
     case CURLOPT_FOLLOWLOCATION:
         lval = zend_is_true(zvalue);
-        error = curl_easy_setopt(ch->cp, (CURLoption) option, lval);
+        error = curl_easy_setopt(ch->cp, (CURLoption) option, (long) lval);
         break;
+#endif
 
     case CURLOPT_POSTFIELDS:
         if (Z_TYPE_P(zvalue) == IS_ARRAY) {
-            if (zend_hash_num_elements(HASH_OF(zvalue)) == 0) {
+            if (zend_hash_num_elements(Z_ARRVAL_P(zvalue)) == 0) {
                 /* no need to build the mime structure for empty hashtables;
                    also works around https://github.com/curl/curl/issues/6455 */
                 curl_easy_setopt(ch->cp, CURLOPT_POSTFIELDS, "");
-                error = curl_easy_setopt(ch->cp, CURLOPT_POSTFIELDSIZE, 0);
+                error = curl_easy_setopt(ch->cp, CURLOPT_POSTFIELDSIZE, 0L);
             } else {
                 return build_mime_structure_from_hash(ch, zvalue);
             }
@@ -2051,6 +2006,9 @@ static zend_result _php_curl_setopt(php_curl *ch, zend_long option, zval *zvalue
         break;
 
     /* Curl off_t options */
+#if PHP_VERSION_ID >= 80500
+    case CURLOPT_INFILESIZE_LARGE:
+#endif
     case CURLOPT_MAX_RECV_SPEED_LARGE:
     case CURLOPT_MAX_SEND_SPEED_LARGE:
     case CURLOPT_MAXFILESIZE_LARGE:
@@ -2061,7 +2019,7 @@ static zend_result _php_curl_setopt(php_curl *ch, zend_long option, zval *zvalue
 
     case CURLOPT_POSTREDIR:
         lval = zval_get_long(zvalue);
-        error = curl_easy_setopt(ch->cp, CURLOPT_POSTREDIR, lval & CURL_REDIR_POST_ALL);
+        error = curl_easy_setopt(ch->cp, CURLOPT_POSTREDIR, (long) (lval & CURL_REDIR_POST_ALL));
         break;
 
     /* the following options deal with files, therefore the open_basedir check
@@ -2099,25 +2057,37 @@ static zend_result _php_curl_setopt(php_curl *ch, zend_long option, zval *zvalue
         if (zend_is_true(zvalue)) {
             curl_easy_setopt(ch->cp, CURLOPT_DEBUGFUNCTION, fn_debug);
             curl_easy_setopt(ch->cp, CURLOPT_DEBUGDATA, (void *) ch);
-            curl_easy_setopt(ch->cp, CURLOPT_VERBOSE, 1);
+            curl_easy_setopt(ch->cp, CURLOPT_VERBOSE, 1L);
         } else {
             curl_easy_setopt(ch->cp, CURLOPT_DEBUGFUNCTION, NULL);
             curl_easy_setopt(ch->cp, CURLOPT_DEBUGDATA, NULL);
-            curl_easy_setopt(ch->cp, CURLOPT_VERBOSE, 0);
+            curl_easy_setopt(ch->cp, CURLOPT_VERBOSE, 0L);
         }
         break;
 
     case CURLOPT_SHARE: {
-        if (Z_TYPE_P(zvalue) == IS_OBJECT && Z_OBJCE_P(zvalue) == curl_share_ce) {
-            php_curlsh *sh = Z_CURL_SHARE_P(zvalue);
-            curl_easy_setopt(ch->cp, CURLOPT_SHARE, sh->share);
-
-            if (ch->share) {
-                OBJ_RELEASE(&ch->share->std);
-            }
-            GC_ADDREF(&sh->std);
-            ch->share = sh;
+#if PHP_VERSION_ID >= 80500
+        if (Z_TYPE_P(zvalue) != IS_OBJECT) {
+            break;
         }
+
+        if (Z_OBJCE_P(zvalue) != php_curl_share_ce && Z_OBJCE_P(zvalue) != php_curl_share_persistent_ce) {
+            break;
+        }
+#else
+        if (Z_TYPE_P(zvalue) == IS_OBJECT && Z_OBJCE_P(zvalue) == php_curl_share_ce) {
+#endif
+        php_curlsh *sh = Z_CURL_SHARE_P(zvalue);
+        curl_easy_setopt(ch->cp, CURLOPT_SHARE, sh->share);
+
+        if (ch->share) {
+            OBJ_RELEASE(&ch->share->std);
+        }
+        GC_ADDREF(&sh->std);
+        ch->share = sh;
+#if PHP_VERSION_ID < 80500
+    }
+#endif
     } break;
 
     /* Curl blob options */
@@ -2172,7 +2142,7 @@ PHP_FUNCTION(swoole_native_curl_setopt) {
     php_curl *ch;
 
     ZEND_PARSE_PARAMETERS_START(3, 3)
-    Z_PARAM_OBJECT_OF_CLASS(zid, curl_ce)
+    Z_PARAM_OBJECT_OF_CLASS(zid, php_curl_ce)
     Z_PARAM_LONG(options)
     Z_PARAM_ZVAL(zvalue)
     ZEND_PARSE_PARAMETERS_END();
@@ -2206,7 +2176,7 @@ PHP_FUNCTION(swoole_native_curl_setopt_array) {
     }
 
     ZEND_HASH_FOREACH_KEY_VAL(Z_ARRVAL_P(arr), option, string_key, entry) {
-        if (string_key) {
+        if (UNEXPECTED(string_key)) {
             zend_argument_value_error(2, "contains an invalid cURL option");
             RETURN_THROWS();
         }
@@ -2425,6 +2395,11 @@ PHP_FUNCTION(swoole_native_curl_getinfo) {
         if (curl_easy_getinfo(ch->cp, CURLINFO_APPCONNECT_TIME_T, &co) == CURLE_OK) {
             CAAL("appconnect_time_us", co);
         }
+#if LIBCURL_VERSION_NUM >= 0x080600 && PHP_VERSION_ID >= 80500 /* Available since 8.6.0 */
+        if (curl_easy_getinfo(ch->cp, CURLINFO_QUEUE_TIME_T, &co) == CURLE_OK) {
+            CAAL("queue_time_us", co);
+        }
+#endif
         if (curl_easy_getinfo(ch->cp, CURLINFO_CONNECT_TIME_T, &co) == CURLE_OK) {
             CAAL("connect_time_us", co);
         }
@@ -2463,6 +2438,26 @@ PHP_FUNCTION(swoole_native_curl_getinfo) {
         if (curl_easy_getinfo(ch->cp, CURLINFO_CAINFO, &s_code) == CURLE_OK) {
             CAAS("cainfo", s_code);
         }
+#endif
+#if PHP_VERSION_ID >= 80500
+#if LIBCURL_VERSION_NUM >= 0x080700 /* Available since 8.7.0 */
+        if (curl_easy_getinfo(ch->cp, CURLINFO_USED_PROXY, &l_code) == CURLE_OK) {
+            CAAL("used_proxy", l_code);
+        }
+#endif
+#if LIBCURL_VERSION_NUM >= 0x080c00 /* Available since 8.12.0 */
+        if (curl_easy_getinfo(ch->cp, CURLINFO_HTTPAUTH_USED, &l_code) == CURLE_OK) {
+            CAAL("httpauth_used", l_code);
+        }
+        if (curl_easy_getinfo(ch->cp, CURLINFO_PROXYAUTH_USED, &l_code) == CURLE_OK) {
+            CAAL("proxyauth_used", l_code);
+        }
+#endif
+#if LIBCURL_VERSION_NUM >= 0x080200 /* Available since 8.2.0 */
+        if (curl_easy_getinfo(ch->cp, CURLINFO_CONN_ID, &co) == CURLE_OK) {
+            CAAL("conn_id", co);
+        }
+#endif
 #endif
     } else {
         switch (option) {
@@ -2529,6 +2524,9 @@ PHP_FUNCTION(swoole_native_curl_getinfo) {
                 if (curl_easy_getinfo(ch->cp, (CURLINFO) option, &slist) == CURLE_OK) {
                     struct curl_slist *current = slist;
                     array_init(return_value);
+#if PHP_VERSION_ID >= 80500
+			zend_hash_real_init_packed(Z_ARRVAL_P(return_value));
+#endif
                     while (current) {
                         add_next_index_string(return_value, current->data);
                         current = current->next;
@@ -2563,7 +2561,7 @@ PHP_FUNCTION(swoole_native_curl_error) {
     php_curl *ch;
 
     ZEND_PARSE_PARAMETERS_START(1, 1)
-    Z_PARAM_OBJECT_OF_CLASS(zid, curl_ce)
+    Z_PARAM_OBJECT_OF_CLASS(zid, php_curl_ce)
     ZEND_PARSE_PARAMETERS_END();
 
     if ((ch = swoole_curl_get_handle(zid)) == NULL) {
@@ -2589,7 +2587,7 @@ PHP_FUNCTION(swoole_native_curl_errno) {
     php_curl *ch;
 
     ZEND_PARSE_PARAMETERS_START(1, 1)
-    Z_PARAM_OBJECT_OF_CLASS(zid, curl_ce)
+    Z_PARAM_OBJECT_OF_CLASS(zid, php_curl_ce)
     ZEND_PARSE_PARAMETERS_END();
 
     if ((ch = swoole_curl_get_handle(zid)) == NULL) {
@@ -2606,7 +2604,7 @@ PHP_FUNCTION(swoole_native_curl_close) {
     php_curl *ch;
 
     ZEND_PARSE_PARAMETERS_START(1, 1)
-    Z_PARAM_OBJECT_OF_CLASS(zid, curl_ce)
+    Z_PARAM_OBJECT_OF_CLASS(zid, php_curl_ce)
     ZEND_PARSE_PARAMETERS_END();
 
     if ((ch = swoole_curl_get_handle(zid)) == NULL) {
@@ -2636,22 +2634,32 @@ static void swoole_curl_free_obj(zend_object *object) {
     swoole_curl_verify_handlers(ch, /* reporterror */ false);
 
     swoole::curl::Handle *handle = swoole::curl::get_handle(ch->cp);
-    if (handle && handle->multi) {
-        handle->multi->remove_handle(handle);
+    if (!handle) {
+        php_curl_object_handlers->free_obj(object);
+        return;
     }
 
-    curl_easy_cleanup(ch->cp);
+    if (handle->multi) {
+        handle->multi->remove_handle(handle);
+    }
 
     /* cURL destructors should be invoked only by last curl handle */
     if (--(*ch->clone) == 0) {
         zend_llist_clean(&ch->to_free->post);
         zend_llist_clean(&ch->to_free->stream);
-
+#if PHP_VERSION_ID >= 80500
+	zend_hash_destroy(&ch->to_free->slist);
+#else
         zend_hash_destroy(ch->to_free->slist);
         efree(ch->to_free->slist);
+#endif
         efree(ch->to_free);
         efree(ch->clone);
         swoole::curl::destroy_handle(ch->cp);
+    }
+
+    if (ch->cp) {
+        curl_easy_cleanup(ch->cp);
     }
 
     smart_str_free(&ch->handlers.write->buf);
@@ -2709,24 +2717,6 @@ static void swoole_curl_free_obj(zend_object *object) {
     }
 
     zend_object_std_dtor(&ch->std);
-}
-/* }}} */
-
-/* {{{ return string describing error code */
-PHP_FUNCTION(swoole_native_curl_strerror) {
-    zend_long code;
-    const char *str;
-
-    ZEND_PARSE_PARAMETERS_START(1, 1)
-    Z_PARAM_LONG(code)
-    ZEND_PARSE_PARAMETERS_END();
-
-    str = curl_easy_strerror((CURLcode) code);
-    if (str) {
-        RETURN_STRING(str);
-    } else {
-        RETURN_NULL();
-    }
 }
 /* }}} */
 
@@ -2795,7 +2785,7 @@ PHP_FUNCTION(swoole_native_curl_reset) {
     php_curl *ch;
 
     ZEND_PARSE_PARAMETERS_START(1, 1)
-    Z_PARAM_OBJECT_OF_CLASS(zid, curl_ce)
+    Z_PARAM_OBJECT_OF_CLASS(zid, php_curl_ce)
     ZEND_PARSE_PARAMETERS_END();
 
     if ((ch = swoole_curl_get_handle(zid)) == NULL) {
@@ -2879,7 +2869,7 @@ PHP_FUNCTION(swoole_native_curl_pause) {
     php_curl *ch;
 
     ZEND_PARSE_PARAMETERS_START(2, 2)
-    Z_PARAM_OBJECT_OF_CLASS(zid, curl_ce)
+    Z_PARAM_OBJECT_OF_CLASS(zid, php_curl_ce)
     Z_PARAM_LONG(bitmask)
     ZEND_PARSE_PARAMETERS_END();
 
@@ -2899,7 +2889,7 @@ PHP_FUNCTION(swoole_native_curl_upkeep) {
     php_curl *ch;
 
     ZEND_PARSE_PARAMETERS_START(1, 1)
-    Z_PARAM_OBJECT_OF_CLASS(zid, curl_ce)
+    Z_PARAM_OBJECT_OF_CLASS(zid, php_curl_ce)
     ZEND_PARSE_PARAMETERS_END();
 
     if ((ch = swoole_curl_get_handle(zid)) == NULL) {

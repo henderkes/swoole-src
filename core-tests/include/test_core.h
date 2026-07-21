@@ -1,7 +1,7 @@
 #pragma once
 
-#include "swoole_api.h"
 #include "swoole_client.h"
+#include "swoole_socket_impl.h"
 
 #include <gtest/gtest.h>
 
@@ -47,6 +47,9 @@
 #define TEST_LOG_FILE "/tmp/swoole.log"
 #define TEST_SOCK_FILE "/tmp/swoole-core-tests.sock"
 
+#define TEST_WRITEV_OFFSET 87
+#define TEST_READV_OFFSET 1949
+
 #define TEST_COUNTER_NUM 32
 
 #define TEST_REQUEST_BAIDU                                                                                             \
@@ -57,10 +60,17 @@
     "Chrome/51.0.2704.106 Safari/537.36"                                                                               \
     "\r\n\r\n"
 
+#define CRLF "\r\n"
+#define EOF_PACKET "hello world" CRLF
+#define EOF_PACKET_2 "php&swoole, java&golang" CRLF
+#define RECV_TIMEOUT 10.0
+
 #define ASSERT_MEMEQ(x, y, n) ASSERT_EQ(memcmp((x), (y), n), 0)
 #define EXPECT_MEMEQ(x, y, n) EXPECT_EQ(memcmp((x), (y), n), 0)
 #define ASSERT_ERREQ(x) ASSERT_EQ(swoole_get_last_error(), x)
 #define EXPECT_ERREQ(x) EXPECT_EQ(swoole_get_last_error(), x)
+
+#define TEST_WRITE(fd, s) ASSERT_EQ(write(fd, s, strlen(s)), strlen(s))
 
 #define TIMER_PARAMS swoole::Timer *timer, swoole::TimerNode *tnode
 
@@ -70,6 +80,10 @@
 #else
 #define DEBUG() swoole::test::null_stream
 #define debug_info(...)
+#endif
+
+#ifdef __ANDROID__
+#define sysv_signal signal
 #endif
 
 namespace swoole {
@@ -93,6 +107,7 @@ int get_random_port();
 int has_threads();
 int has_child_processes();
 int wait_all_child_processes(bool verbose = false);
+bool is_valid_fd(int fd);
 
 pid_t spawn_exec(const std::function<void(void)> &fn);
 int spawn_exec_and_wait(const std::function<void(void)> &fn);
@@ -106,6 +121,8 @@ void counter_incr_and_put_log(int index, const char *msg);
 
 int dump_cert_info(const char *data, size_t len);
 int recursive_rmdir(const char *path);
+
+std::pair<std::shared_ptr<CoSocket>, std::shared_ptr<CoSocket>> create_socket_pair();
 
 static inline int dump_cert_info(const String *str) {
     return dump_cert_info(str->str, str->length);

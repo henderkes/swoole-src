@@ -148,7 +148,7 @@ TEST(timer, error) {
     SwooleTG.timer = nullptr;
 
     swoole_timer_free();
-    swoole_timer_select(); // no effect
+    swoole_timer_select();  // no effect
     ASSERT_EQ(swoole_timer_get(1), nullptr);
     ASSERT_FALSE(swoole_timer_clear(1));
     ASSERT_FALSE(swoole_timer_exists(1));
@@ -202,4 +202,14 @@ TEST(timer, reinit) {
     ASSERT_LE(ms2 - ms1, 510);
     ASSERT_EQ(timer1_count, 1);
     ASSERT_EQ(timer2_count, 5);
+}
+
+TEST(timer, realtime_add) {
+	timespec ts;
+	ts.tv_sec = 1;
+	ts.tv_nsec = 900L * SW_NUM_MILLION;
+
+	swoole::realtime_add(&ts, 1905);
+	ASSERT_EQ(ts.tv_sec, 3);
+	ASSERT_EQ(ts.tv_nsec, 805L * SW_NUM_MILLION);
 }

@@ -35,46 +35,96 @@ SW_EXTERN_C_END
 #error "require cURL version 7.56.0 or later"
 #endif
 
+#include <unordered_set>
+
+#if defined(_WIN32) && defined(SW_USE_IOCP)
+#include "swoole_iocp.h"
+#define SW_CURL_USE_IOCP 1
+#endif
+
 CURLcode swoole_curl_easy_perform(CURL *cp);
 php_curl *swoole_curl_get_handle(zval *zid, bool exclusive = true, bool required = true);
+void swoole_curl_easy_reset(CURL *curl);
 
 namespace swoole {
 namespace curl {
 
 class Multi;
+struct IocpOperation;
 
-struct HandleSocket {
+struct Socket {
+    Multi *multi;
+#ifdef SW_CURL_USE_IOCP
+    IocpOperation *operation;
+#else
     network::Socket *socket;
-    int event_bitmask;
-    int event_fd;
+#endif
+    int bitmask;
+    curl_socket_t sockfd;
     int action;
+    bool deleted;
+
+    Socket()
+        : multi(nullptr),
+#ifdef SW_CURL_USE_IOCP
+          operation(nullptr),
+#else
+          socket(nullptr),
+#endif
+          bitmask(0),
+          sockfd(CURL_SOCKET_BAD),
+          action(CURL_POLL_NONE),
+          deleted(false) {}
 };
 
 struct Handle {
     CURL *cp;
     Multi *multi;
-    // This is only for the swoole_curl_easy_perform function, and it has a one-to-one relationship with the curl
-    // handle. It must be destroyed when the curl handle is released.
+    curl_slist *resolve;
+    /**
+     * This is only for the swoole_curl_easy_perform function,
+     * and it has a one-to-one relationship with the curl handle.
+     * It must be destroyed when the curl handle is released.
+     */
     Multi *easy_multi;
-    std::unordered_map<int, HandleSocket *> sockets;
 
-    Handle(CURL *_cp) {
+    explicit Handle(CURL *_cp) {
         cp = _cp;
         multi = nullptr;
+        resolve = nullptr;
         easy_multi = nullptr;
     }
 
-    HandleSocket *create_socket(curl_socket_t sockfd);
-    void destroy_socket(curl_socket_t sockfd);
+    ~Handle() {
+        clear_resolve();
+    }
+
+    void clear_resolve() {
+        if (resolve) {
+            curl_easy_setopt(cp, CURLOPT_RESOLVE, nullptr);
+            curl_slist_free_all(resolve);
+            resolve = nullptr;
+        }
+    }
+
+    void set_resolve(curl_slist *resolve_) {
+        clear_resolve();
+        resolve = resolve_;
+        curl_easy_setopt(cp, CURLOPT_RESOLVE, resolve);
+    }
 };
 
+void minit();
 Handle *get_handle(CURL *cp);
 Handle *create_handle(CURL *ch);
 void destroy_handle(CURL *ch);
+void prepare_resolve(Handle *handle);
 
 struct Selector {
     bool timer_callback = false;
-    std::set<Handle *> active_handles;
+    bool executing = false;
+    std::unordered_set<Socket *> active_sockets;
+    std::unordered_set<Socket *> release_sockets;
 };
 
 class Multi {
@@ -83,25 +133,34 @@ class Multi {
     long timeout_ms_ = 0;
     Coroutine *co = nullptr;
     int running_handles_ = 0;
-    int event_count_ = 0;
     bool defer_callback = false;
     Selector selector;
+    std::unordered_map<curl_socket_t, Socket *> sockets;
 
-    CURLcode read_info();
+    CURLcode read_info() const;
 
-    HandleSocket *create_socket(Handle *handle, curl_socket_t sockfd);
-
-    void set_event(CURL *cp, void *socket_ptr, curl_socket_t sockfd, int action);
-    void del_event(CURL *cp, void *socket_ptr, curl_socket_t sockfd);
+#ifdef SW_CURL_USE_IOCP
+    int post_event(Socket *curl_socket, int bitmask);
+    void cancel_event(IocpOperation *operation);
+    void release_socket(Socket *curl_socket);
+    void try_free_socket(Socket *curl_socket);
+#endif
+    int set_event(void *socket_ptr, curl_socket_t sockfd, int action);
+    int del_event(void *socket_ptr, curl_socket_t sockfd);
     void selector_finish();
+    void selector_prepare();
+
+    bool wait_event() const {
+        return timer || !sockets.empty();
+    }
 
     void add_timer(long timeout_ms) {
         if (timer && swoole_timer_is_available()) {
             swoole_timer_del(timer);
         }
         timeout_ms_ = timeout_ms;
-        timer = swoole_timer_add(timeout_ms, false, [this](Timer *timer, TimerNode *tnode) {
-            this->timer = nullptr;
+        timer = swoole_timer_add(timeout_ms, false, [this](Timer *_timer, TimerNode *tnode) {
+            timer = nullptr;
             callback(nullptr, 0);
         });
     }
@@ -121,42 +180,43 @@ class Multi {
     }
 
   public:
-    Multi() {
-        multi_handle_ = curl_multi_init();
-        co = nullptr;
-        curl_multi_setopt(multi_handle_, CURLMOPT_SOCKETFUNCTION, handle_socket);
-        curl_multi_setopt(multi_handle_, CURLMOPT_TIMERFUNCTION, handle_timeout);
-        curl_multi_setopt(multi_handle_, CURLMOPT_SOCKETDATA, this);
-        curl_multi_setopt(multi_handle_, CURLMOPT_TIMERDATA, this);
-    }
+    Multi();
+    ~Multi();
 
-    ~Multi() {
-        del_timer();
-        curl_multi_cleanup(multi_handle_);
-    }
-
-    CURLM *get_multi_handle() {
+    CURLM *get_multi_handle() const {
         return multi_handle_;
     }
 
-    int get_running_handles() {
+    int get_running_handles() const {
         return running_handles_;
     }
 
     CURLMcode add_handle(Handle *handle);
-    CURLMcode remove_handle(Handle *handle);
+    CURLMcode remove_handle(Handle *handle) const;
 
     CURLMcode perform() {
         return curl_multi_perform(multi_handle_, &running_handles_);
     }
 
     int get_event(int action) {
-        return action == CURL_POLL_IN ? SW_EVENT_READ : SW_EVENT_WRITE;
+        switch (action) {
+        case CURL_POLL_IN:
+            return SW_EVENT_READ;
+        case CURL_POLL_OUT:
+            return SW_EVENT_WRITE;
+        case CURL_POLL_INOUT:
+            return SW_EVENT_READ | SW_EVENT_WRITE;
+        default:
+            return 0;
+        }
     }
 
     Coroutine *check_bound_co() {
         if (co) {
-            swoole_fatal_error(SW_ERROR_CO_HAS_BEEN_BOUND, "cURL is executing, cannot be operated");
+            Coroutine::set_socket_bound_cid(co->get_cid());
+            swoole_fatal_error(SW_ERROR_CO_HAS_BEEN_BOUND,
+                               "This cURL handle is currently executing in coroutine#%ld, cannot be operated",
+                               co->get_cid());
             return nullptr;
         }
         return Coroutine::get_current_safe();
@@ -164,7 +224,7 @@ class Multi {
 
     CURLcode exec(Handle *handle);
     long select(php_curlm *mh, double timeout = -1);
-    void callback(Handle *handle, int event_bitmask, int sockfd = -1);
+    void callback(Socket *curl_socket, int bitmask, int sockfd = -1);
 
     static int cb_readable(Reactor *reactor, Event *event);
     static int cb_writable(Reactor *reactor, Event *event);

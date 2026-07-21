@@ -23,7 +23,7 @@
 #ifdef SW_USE_SQLITE
 using swoole::Coroutine;
 
-static SW_THREAD_LOCAL bool swoole_sqlite_blocking = true;
+static bool swoole_sqlite_blocking = true;
 
 void swoole_sqlite_set_blocking(bool blocking) {
     if (blocking) {
@@ -96,9 +96,22 @@ int swoole_sqlite3_step(sqlite3_stmt *stmt) {
 void php_swoole_sqlite_minit(int module_id) {
     if (zend_hash_str_find(&php_pdo_get_dbh_ce()->constants_table, ZEND_STRL("SQLITE_ATTR_OPEN_FLAGS")) == nullptr) {
 #ifdef SQLITE_DETERMINISTIC
+#if PHP_VERSION_ID >= 80500
+        REGISTER_PDO_CLASS_CONST_LONG_DEPRECATED_85("SQLITE_DETERMINISTIC", (zend_long) SQLITE_DETERMINISTIC);
+#else
         REGISTER_PDO_CLASS_CONST_LONG("SQLITE_DETERMINISTIC", (zend_long) SQLITE_DETERMINISTIC);
 #endif
+#endif
 
+#if PHP_VERSION_ID >= 80500
+        REGISTER_PDO_CLASS_CONST_LONG_DEPRECATED_85("SQLITE_ATTR_OPEN_FLAGS", (zend_long) PDO_SQLITE_ATTR_OPEN_FLAGS);
+        REGISTER_PDO_CLASS_CONST_LONG_DEPRECATED_85("SQLITE_OPEN_READONLY", (zend_long) SQLITE_OPEN_READONLY);
+        REGISTER_PDO_CLASS_CONST_LONG_DEPRECATED_85("SQLITE_OPEN_READWRITE", (zend_long) SQLITE_OPEN_READWRITE);
+        REGISTER_PDO_CLASS_CONST_LONG_DEPRECATED_85("SQLITE_OPEN_CREATE", (zend_long) SQLITE_OPEN_CREATE);
+        REGISTER_PDO_CLASS_CONST_LONG_DEPRECATED_85("SQLITE_ATTR_READONLY_STATEMENT", (zend_long) PDO_SQLITE_ATTR_READONLY_STATEMENT);
+        REGISTER_PDO_CLASS_CONST_LONG_DEPRECATED_85("SQLITE_ATTR_EXTENDED_RESULT_CODES",
+                                      (zend_long) PDO_SQLITE_ATTR_EXTENDED_RESULT_CODES);
+#else
         REGISTER_PDO_CLASS_CONST_LONG("SQLITE_ATTR_OPEN_FLAGS", (zend_long) PDO_SQLITE_ATTR_OPEN_FLAGS);
         REGISTER_PDO_CLASS_CONST_LONG("SQLITE_OPEN_READONLY", (zend_long) SQLITE_OPEN_READONLY);
         REGISTER_PDO_CLASS_CONST_LONG("SQLITE_OPEN_READWRITE", (zend_long) SQLITE_OPEN_READWRITE);
@@ -106,13 +119,14 @@ void php_swoole_sqlite_minit(int module_id) {
         REGISTER_PDO_CLASS_CONST_LONG("SQLITE_ATTR_READONLY_STATEMENT", (zend_long) PDO_SQLITE_ATTR_READONLY_STATEMENT);
         REGISTER_PDO_CLASS_CONST_LONG("SQLITE_ATTR_EXTENDED_RESULT_CODES",
                                       (zend_long) PDO_SQLITE_ATTR_EXTENDED_RESULT_CODES);
+#endif
     }
 
     php_pdo_unregister_driver(&swoole_pdo_sqlite_driver);
     php_pdo_register_driver(&swoole_pdo_sqlite_driver);
 }
 
-void php_swoole_sqlite_mshutdown(void) {
+void php_swoole_sqlite_mshutdown() {
     php_pdo_unregister_driver(&swoole_pdo_sqlite_driver);
 }
 #endif

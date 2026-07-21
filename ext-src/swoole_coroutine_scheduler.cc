@@ -28,7 +28,6 @@ using swoole::Coroutine;
 using swoole::NameResolver;
 using swoole::PHPCoroutine;
 using swoole::Reactor;
-using swoole::coroutine::Socket;
 using swoole::coroutine::System;
 
 struct SchedulerTask {
@@ -53,11 +52,12 @@ static PHP_METHOD(swoole_coroutine_scheduler, start);
 SW_EXTERN_C_END
 
 static sw_inline SchedulerObject *scheduler_get_object(zend_object *obj) {
-    return (SchedulerObject *) ((char *) obj - swoole_coroutine_scheduler_handlers.offset);
+    return reinterpret_cast<SchedulerObject *>(reinterpret_cast<char *>(obj) -
+                                               swoole_coroutine_scheduler_handlers.offset);
 }
 
 static zend_object *scheduler_create_object(zend_class_entry *ce) {
-    SchedulerObject *s = (SchedulerObject *) zend_object_alloc(sizeof(SchedulerObject), ce);
+    auto *s = static_cast<SchedulerObject *>(zend_object_alloc(sizeof(SchedulerObject), ce));
     zend_object_std_init(&s->std, ce);
     object_properties_init(&s->std, ce);
     s->std.handlers = &swoole_coroutine_scheduler_handlers;
@@ -110,18 +110,17 @@ static zend::Callable *exit_condition_fci_cache = nullptr;
 
 static bool php_swoole_coroutine_reactor_can_exit(Reactor *reactor, size_t &event_num) {
     zval retval;
-    int success;
 
     SW_ASSERT(exit_condition_fci_cache);
     ZVAL_NULL(&retval);
-    success = sw_zend_call_function_ex(nullptr, exit_condition_fci_cache->ptr(), 0, nullptr, &retval);
+    int success = sw_zend_call_function_ex(nullptr, exit_condition_fci_cache->ptr(), 0, nullptr, &retval);
     if (UNEXPECTED(success != SUCCESS)) {
         php_swoole_fatal_error(E_ERROR, "Coroutine can_exit callback handler error");
     }
     if (UNEXPECTED(EG(exception))) {
         zend_exception_error(EG(exception), E_ERROR);
     }
-    return !(Z_TYPE_P(&retval) == IS_FALSE);
+    return Z_TYPE_P(&retval) != IS_FALSE;
 }
 
 void php_swoole_coroutine_scheduler_rshutdown() {
@@ -194,26 +193,23 @@ PHP_METHOD(swoole_coroutine_scheduler, set) {
         System::set_dns_cache_expire((time_t) zval_get_long(ztmp));
     }
     if (php_swoole_array_get_value(vht, "dns_cache_capacity", ztmp)) {
-        System::set_dns_cache_capacity((size_t) zval_get_long(ztmp));
+        zend_long capacity = zval_get_long(ztmp);
+        System::set_dns_cache_capacity(capacity <= 0 ? 0 : (size_t) capacity);
     }
     /* Reactor can exit */
     if ((ztmp = zend_hash_str_find(vht, ZEND_STRL("exit_condition")))) {
+        auto exit_condition = sw_callable_create(ztmp);
+        if (!exit_condition) {
+            return;
+        }
         if (exit_condition_fci_cache) {
             sw_callable_free(exit_condition_fci_cache);
         }
 
-        exit_condition_fci_cache = sw_callable_create(ztmp);
-        if (exit_condition_fci_cache) {
-            SwooleG.user_exit_condition = php_swoole_coroutine_reactor_can_exit;
-            if (sw_reactor()) {
-                sw_reactor()->set_exit_condition(Reactor::EXIT_CONDITION_USER_AFTER_DEFAULT,
-                                                 SwooleG.user_exit_condition);
-            }
-        } else {
-            if (sw_reactor()) {
-                sw_reactor()->remove_exit_condition(Reactor::EXIT_CONDITION_USER_AFTER_DEFAULT);
-                SwooleG.user_exit_condition = nullptr;
-            }
+        exit_condition_fci_cache = exit_condition;
+        SwooleG.user_exit_condition = php_swoole_coroutine_reactor_can_exit;
+        if (sw_reactor()) {
+            sw_reactor()->set_exit_condition(Reactor::EXIT_CONDITION_USER_AFTER_DEFAULT, SwooleG.user_exit_condition);
         }
     }
 }
@@ -239,16 +235,20 @@ static PHP_METHOD(swoole_coroutine_scheduler, add) {
     if (s->started) {
         php_swoole_fatal_error(
             E_WARNING, "scheduler is running, unable to execute %s->add", SW_Z_OBJCE_NAME_VAL_P(ZEND_THIS));
-        RETURN_FALSE;
+        return;
     }
 
-    SchedulerTask *task = (SchedulerTask *) ecalloc(1, sizeof(SchedulerTask));
+    zend_fcall_info fci;
+    zend_fcall_info_cache fci_cache;
 
     ZEND_PARSE_PARAMETERS_START(1, -1)
-    Z_PARAM_FUNC(task->fci, task->fci_cache)
-    Z_PARAM_VARIADIC('*', task->fci.params, task->fci.param_count)
-    ZEND_PARSE_PARAMETERS_END_EX(RETURN_FALSE);
+    Z_PARAM_FUNC(fci, fci_cache)
+    Z_PARAM_VARIADIC('*', fci.params, fci.param_count)
+    ZEND_PARSE_PARAMETERS_END_EX(return);
 
+    auto *task = static_cast<SchedulerTask *>(ecalloc(1, sizeof(SchedulerTask)));
+    task->fci = fci;
+    task->fci_cache = fci_cache;
     task->count = 1;
     scheduler_add_task(s, task);
 }
@@ -258,18 +258,22 @@ static PHP_METHOD(swoole_coroutine_scheduler, parallel) {
     if (s->started) {
         php_swoole_fatal_error(
             E_WARNING, "scheduler is running, unable to execute %s->parallel", SW_Z_OBJCE_NAME_VAL_P(ZEND_THIS));
-        RETURN_FALSE;
+        return;
     }
 
-    SchedulerTask *task = (SchedulerTask *) ecalloc(1, sizeof(SchedulerTask));
     zend_long count;
+    zend_fcall_info fci;
+    zend_fcall_info_cache fci_cache;
 
     ZEND_PARSE_PARAMETERS_START(2, -1)
     Z_PARAM_LONG(count)
-    Z_PARAM_FUNC(task->fci, task->fci_cache)
-    Z_PARAM_VARIADIC('*', task->fci.params, task->fci.param_count)
-    ZEND_PARSE_PARAMETERS_END_EX(RETURN_FALSE);
+    Z_PARAM_FUNC(fci, fci_cache)
+    Z_PARAM_VARIADIC('*', fci.params, fci.param_count)
+    ZEND_PARSE_PARAMETERS_END_EX(return);
 
+    auto *task = static_cast<SchedulerTask *>(ecalloc(1, sizeof(SchedulerTask)));
+    task->fci = fci;
+    task->fci_cache = fci_cache;
     task->count = count;
     scheduler_add_task(s, task);
 }
@@ -286,12 +290,12 @@ static PHP_METHOD(swoole_coroutine_scheduler, start) {
         RETURN_FALSE;
     }
 
-    s->started = true;
-
     if (!s->list) {
         php_swoole_fatal_error(E_WARNING, "no coroutine task");
         RETURN_FALSE;
     }
+
+    s->started = true;
 
     while (!s->list->empty()) {
         SchedulerTask *task = s->list->front();

@@ -17,7 +17,6 @@
 
 #pragma once
 
-#include "swoole.h"
 #include "swoole_socket.h"
 #include "swoole_coroutine.h"
 #include "swoole_protocol.h"
@@ -51,19 +50,19 @@ class Socket {
     static TimeoutType timeout_type_list[4];
 
     Socket(int domain, int type, int protocol);
-    Socket(int _fd, int _domain, int _type, int _protocol);
+    Socket(swSocketFd _fd, int _domain, int _type, int _protocol);
     explicit Socket(SocketType type = SW_SOCK_TCP);
-    Socket(int _fd, SocketType _type);
-    ~Socket();
+    Socket(swSocketFd _fd, SocketType _type);
+    virtual ~Socket();
     /**
      * If SSL is enabled, an SSL handshake will automatically take place during the connect() method.
      * When connect() returns true, it indicates that the TCP connection has been successfully
      * established and the SSL handshake has also succeeded.
      */
     bool connect(const std::string &host, int port = 0, int flags = 0);
-    bool connect(const sockaddr *addr, socklen_t addrlen);
+    virtual bool connect(const sockaddr *addr, socklen_t addrlen);
     bool shutdown(int how = SHUT_RDWR);
-    bool cancel(EventType event);
+    virtual bool cancel(EventType event);
     bool close();
 
     bool is_connected() const {
@@ -80,8 +79,8 @@ class Socket {
 
     bool check_liveness();
     ssize_t peek(void *_buf, size_t _n);
-    ssize_t recv(void *_buf, size_t _n);
-    ssize_t send(const void *_buf, size_t _n);
+    virtual ssize_t recv(void *_buf, size_t _n);
+    virtual ssize_t send(const void *_buf, size_t _n);
 
     ssize_t send(const std::string &buf) {
         return send(buf.c_str(), buf.length());
@@ -90,20 +89,20 @@ class Socket {
     /**
      * The read()/write()/recvmsg()/sendmsg() functions currently does not support SSL
      */
-    ssize_t read(void *_buf, size_t _n);
-    ssize_t write(const void *__buf, size_t __n);
-    ssize_t recvmsg(msghdr *msg, int flags);
-    ssize_t sendmsg(const msghdr *msg, int flags);
+    virtual ssize_t read(void *_buf, size_t _n);
+    virtual ssize_t write(const void *_buf, size_t _n);
+    virtual ssize_t recvmsg(msghdr *msg, int flags);
+    virtual ssize_t sendmsg(const msghdr *msg, int flags);
 
-    ssize_t readv(network::IOVector *io_vector);
-    ssize_t readv_all(network::IOVector *io_vector);
-    ssize_t writev(network::IOVector *io_vector);
-    ssize_t writev_all(network::IOVector *io_vector);
-    ssize_t recv_all(void *__buf, size_t __n);
-    ssize_t send_all(const void *__buf, size_t __n);
+    virtual ssize_t readv(network::IOVector *io_vector);
+    virtual ssize_t readv_all(network::IOVector *io_vector);
+    virtual ssize_t writev(network::IOVector *io_vector);
+    virtual ssize_t writev_all(network::IOVector *io_vector);
+    virtual ssize_t recv_all(void *_buf, size_t _n);
+    virtual ssize_t send_all(const void *_buf, size_t _n);
     ssize_t recv_packet(double timeout = 0);
-    ssize_t recv_line(void *__buf, size_t maxlen);
-    ssize_t recv_with_buffer(void *__buf, size_t __n);
+    ssize_t recv_line(void *_buf, size_t maxlen);
+    ssize_t recv_with_buffer(void *_buf, size_t _n);
 
     char *pop_packet() const {
         if (read_buffer->offset == 0) {
@@ -113,7 +112,7 @@ class Socket {
         }
     }
 
-    bool poll(EventType type, double timeout = 0);
+    virtual bool poll(EventType _type, double timeout = 0);
     /**
      * If the server has SSL enabled, you must explicitly call `ssl_handshake()`,
      * as it will not be automatically executed within the `accept()` function.
@@ -128,12 +127,11 @@ class Socket {
     bool bind(const std::string &address, int port = 0);
     bool bind(const sockaddr *sa, socklen_t len);
     bool listen(int backlog = 0);
-    bool sendfile(const char *filename, off_t offset, size_t length);
-    ssize_t sendto(std::string host, int port, const void *__buf, size_t __n);
-    ssize_t recvfrom(void *__buf, size_t __n);
-    ssize_t recvfrom(void *__buf, size_t __n, sockaddr *_addr, socklen_t *_socklen);
+    virtual bool sendfile(const char *filename, off_t offset, size_t length);
+    virtual ssize_t sendto(const std::string &host, int port, const void *_buf, size_t _n);
+    ssize_t recvfrom(void *_buf, size_t _n);
+    virtual ssize_t recvfrom(void *_buf, size_t _n, sockaddr *_addr, socklen_t *_socklen);
 
-#ifdef SW_USE_OPENSSL
     /**
      * Operation sequence:
      * 1. enable_ssl_encrypt()
@@ -156,7 +154,7 @@ class Socket {
         return ssl_context.get();
     }
 
-    bool ssl_handshake();
+    virtual bool ssl_handshake();
     bool ssl_verify(bool allow_self_signed);
     std::string ssl_get_peer_cert();
 
@@ -233,7 +231,6 @@ class Socket {
     const std::string &get_ssl_key_file() const {
         return ssl_context->key_file;
     }
-#endif
 
     static inline void init_reactor(Reactor *reactor) {
         reactor->set_handler(SW_FD_CO_SOCKET, SW_EVENT_READ, readable_event_callback);
@@ -261,7 +258,7 @@ class Socket {
         return sock_protocol;
     }
 
-    int get_fd() const {
+    swSocketFd get_fd() const {
         return sock_fd;
     }
 
@@ -306,15 +303,9 @@ class Socket {
     const char *get_event_str(EventType event) const;
 
     void check_bound_co(const EventType event) const {
-        long cid = get_bound_cid(event);
-        if (sw_unlikely(cid)) {
-            swoole_fatal_error(SW_ERROR_CO_HAS_BEEN_BOUND,
-                               "Socket#%d has already been bound to another coroutine#%ld, "
-                               "%s of the same socket in coroutine#%ld at the same time is not allowed",
-                               sock_fd,
-                               cid,
-                               get_event_str(event),
-                               Coroutine::get_current_cid());
+        auto bound_cid = get_bound_cid(event);
+        if (sw_unlikely(bound_cid)) {
+            Coroutine::print_socket_bound_error(sock_fd, get_event_str(event), bound_cid);
         }
     }
 
@@ -342,14 +333,18 @@ class Socket {
         errMsg = errString.c_str();
     }
 
-    /* set connect read write timeout */
-    void set_timeout(double timeout, int type = SW_TIMEOUT_ALL);
-
-    void set_timeout(timeval *timeout, int type = SW_TIMEOUT_ALL) {
-        set_timeout((double) timeout->tv_sec + ((double) timeout->tv_usec / 1000 / 1000), type);
+    const char *get_err() {
+        return swoole_strerror(errCode);
     }
 
-    double get_timeout(TimeoutType type) const;
+    /* set connect read write timeout */
+    void set_timeout(double timeout, int _type = SW_TIMEOUT_ALL) const;
+
+    void set_timeout(const timeval *timeout, int _type = SW_TIMEOUT_ALL) const {
+        set_timeout((double) timeout->tv_sec + ((double) timeout->tv_usec / 1000 / 1000), _type);
+    }
+
+    double get_timeout(TimeoutType _type) const;
     bool get_option(int level, int optname, void *optval, socklen_t *optlen) const;
     bool get_option(int level, int optname, int *optval) const;
     bool set_option(int level, int optname, const void *optval, socklen_t optlen) const;
@@ -384,7 +379,7 @@ class Socket {
         buffer_init_size = size;
     }
 
-    int move_fd() {
+    swSocketFd move_fd() {
         sock_fd = SW_BAD_SOCKET;
         return socket->move_fd();
     }
@@ -395,7 +390,6 @@ class Socket {
         return _socket;
     }
 
-#ifdef SW_USE_OPENSSL
     bool ssl_is_available() const {
         return socket && ssl_handshaked;
     }
@@ -404,22 +398,20 @@ class Socket {
         return socket->ssl;
     }
 
-    bool ssl_shutdown() const;
-#endif
+    void ssl_close() const;
 
-  private:
+  protected:
     SocketType type;
     network::Socket *socket = nullptr;
     int sock_domain = 0;
     int sock_type = 0;
     int sock_protocol = 0;
-    int sock_fd = -1;
+    swSocketFd sock_fd = SW_BAD_SOCKET;
 
     Coroutine *read_co = nullptr;
     Coroutine *write_co = nullptr;
-#ifdef SW_USE_OPENSSL
+
     EventType want_event = SW_EVENT_NULL;
-#endif
 
     std::string connect_host;
     int connect_port = 0;
@@ -436,14 +428,12 @@ class Socket {
     EventBarrier *recv_barrier = nullptr;
     EventBarrier *send_barrier = nullptr;
 
-#ifdef SW_USE_OPENSSL
     bool ssl_is_server = false;
     bool ssl_handshaked = false;
     std::shared_ptr<SSLContext> ssl_context = nullptr;
     std::string ssl_host_name;
     bool ssl_context_create();
     bool ssl_create(SSLContext *ssl_context);
-#endif
 
     bool connected = false;
     bool shutdown_read = false;
@@ -463,7 +453,8 @@ class Socket {
 
     void init_sock_type(SocketType _type);
     bool init_sock();
-    bool init_reactor_socket(int fd);
+    bool reinit_sock(SocketType _type);
+    bool init_reactor_socket(swSocketFd fd);
 
     void check_return_value(ssize_t retval) {
         if (retval >= 0) {
@@ -487,8 +478,8 @@ class Socket {
         protocol.package_max_length = SW_INPUT_BUFFER_SIZE;
     }
 
-    bool add_event(const EventType event);
-    bool wait_event(const EventType event, const void **__buf = nullptr, size_t __n = 0);
+    bool add_event(EventType event);
+    bool wait_event(EventType event, const void **_buf = nullptr, size_t _n = 0);
 
     ssize_t recv_packet_with_length_protocol();
     ssize_t recv_packet_with_eof_protocol();
@@ -511,11 +502,9 @@ class Socket {
     bool socks5_handshake();
 
     const std::string &get_http_proxy_host_name() const {
-#ifdef SW_USE_OPENSSL
         if (ssl_context && !ssl_context->tls_host_name.empty()) {
             return ssl_context->tls_host_name;
         }
-#endif
         return http_proxy->target_host;
     }
 
@@ -539,7 +528,7 @@ class Socket {
   public:
     class TimeoutSetter {
       public:
-        TimeoutSetter(Socket *socket, double _timeout, const TimeoutType _type);
+        TimeoutSetter(Socket *socket, double _timeout, TimeoutType _type);
         ~TimeoutSetter();
 
       protected:
@@ -591,5 +580,3 @@ std::string get_ip_by_hosts(const std::string &domain);
 //-------------------------------------------------------------------------------
 }  // namespace coroutine
 }  // namespace swoole
-
-std::shared_ptr<swoole::coroutine::Socket> swoole_coroutine_get_socket_object(int sockfd);

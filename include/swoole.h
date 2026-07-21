@@ -20,7 +20,11 @@
 #ifdef HAVE_CONFIG_H
 #include "config.h"
 #elif defined(ENABLE_PHP_SWOOLE)
+#ifdef _WIN32
+#include "config.w32.h"
+#else
 #include "php_config.h"
+#endif
 #endif
 
 #ifdef __cplusplus
@@ -31,8 +35,10 @@
 #define SW_EXTERN_C_END
 #endif
 
-#ifndef _GNU_SOURCE
-#define _GNU_SOURCE
+#if defined(_WIN32) && !defined(__MINGW32__)
+#include "swoole_win32.h"
+#else
+#include "swoole_posix.h"
 #endif
 
 #ifndef _PTHREAD_PSHARED
@@ -48,12 +54,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <climits>
-#include <unistd.h>
-#include <sched.h> /* sched_yield() */
-#include <pthread.h>
-
-#include <sys/utsname.h>
-#include <sys/time.h>
+#include <inttypes.h>
 
 #include <string>
 #include <memory>
@@ -62,18 +63,6 @@
 #include <mutex>
 
 typedef unsigned long ulong_t;
-
-#ifndef PRId64
-#define PRId64 "lld"
-#endif
-
-#ifndef PRIu64
-#define PRIu64 "llu"
-#endif
-
-#ifndef PRIx64
-#define PRIx64 "llx"
-#endif
 
 #if defined(__GNUC__)
 #if __GNUC__ >= 3
@@ -97,29 +86,37 @@ typedef unsigned long ulong_t;
 #define __builtin_expect(x, expected_value) (x)
 #endif
 
+#if defined(__GNUC__)
 #define sw_likely(x) __builtin_expect(!!(x), 1)
 #define sw_unlikely(x) __builtin_expect(!!(x), 0)
+#elif defined(_MSC_VER)
+#define sw_likely(x) (x)
+#define sw_unlikely(x) (x)
+#else
+#define sw_likely(x) (x)
+#define sw_unlikely(x) (x)
+#endif
 
 #define SW_START_LINE "-------------------------START----------------------------"
 #define SW_END_LINE "--------------------------END-----------------------------"
-#define SW_ECHO_RED "\e[31m%s\e[0m"
-#define SW_ECHO_GREEN "\e[32m%s\e[0m"
-#define SW_ECHO_YELLOW "\e[33m%s\e[0m"
-#define SW_ECHO_BLUE "\e[34m%s\e[0m"
-#define SW_ECHO_MAGENTA "\e[35m%s\e[0m"
-#define SW_ECHO_CYAN "\e[36m%s\e[0m"
-#define SW_ECHO_WHITE "\e[37m%s\e[0m"
+#define SW_ECHO_RED "\x1b[31m%s\x1b[0m"
+#define SW_ECHO_GREEN "\x1b[32m%s\x1b[0m"
+#define SW_ECHO_YELLOW "\x1b[33m%s\x1b[0m"
+#define SW_ECHO_BLUE "\x1b[34m%s\x1b[0m"
+#define SW_ECHO_MAGENTA "\x1b[35m%s\x1b[0m"
+#define SW_ECHO_CYAN "\x1b[36m%s\x1b[0m"
+#define SW_ECHO_WHITE "\x1b[37m%s\x1b[0m"
 
-#define SW_ECHO_LEN_RED "\e[31m%.*s\e[0m"
-#define SW_ECHO_LEN_GREEN "\e[32m%.*s\e[0m"
-#define SW_ECHO_LEN_YELLOW "\e[33m%.*s\e[0m"
-#define SW_ECHO_LEN_BLUE "\e[34m%.*s\e[0m"
-#define SW_ECHO_LEN_MAGENTA "\e[35m%.*s\e[0m"
-#define SW_ECHO_LEN_CYAN "\e[36m%.*s\e[0m"
-#define SW_ECHO_LEN_WHITE "\e[37m%.*s\e[0m"
+#define SW_ECHO_LEN_RED "\x1b[31m%.*s\x1b[0m"
+#define SW_ECHO_LEN_GREEN "\x1b[32m%.*s\x1b[0m"
+#define SW_ECHO_LEN_YELLOW "\x1b[33m%.*s\x1b[0m"
+#define SW_ECHO_LEN_BLUE "\x1b[34m%.*s\x1b[0m"
+#define SW_ECHO_LEN_MAGENTA "\x1b[35m%.*s\x1b[0m"
+#define SW_ECHO_LEN_CYAN "\x1b[36m%.*s\x1b[0m"
+#define SW_ECHO_LEN_WHITE "\x1b[37m%.*s\x1b[0m"
 
-#define SW_ECHO_RED_BG "\e[41m%s\e[0m"
-#define SW_ECHO_GREEN_BG "\e[42m%s\e[0m"
+#define SW_ECHO_RED_BG "\x1b[41m%s\x1b[0m"
+#define SW_ECHO_GREEN_BG "\x1b[42m%s\x1b[0m"
 
 #define SW_COLOR_RED 1
 #define SW_COLOR_GREEN 2
@@ -181,6 +178,12 @@ typedef unsigned long ulong_t;
 #endif
 #define SW_START_SLEEP usleep(100000)  // sleep 0.1s, wait fork and pthread_create
 
+#ifdef _MSC_VER
+#define SW_ALLOCA(size) _alloca(size)
+#else
+#define SW_ALLOCA(size) alloca(size)
+#endif
+
 #ifdef SW_THREAD
 #define SW_THREAD_LOCAL thread_local
 extern std::mutex sw_thread_lock;
@@ -216,7 +219,9 @@ class String;
 class Timer;
 struct TimerNode;
 struct Event;
+class SocketPair;
 class Pipe;
+class UnixSocket;
 class MessageBus;
 class Server;
 namespace network {
@@ -226,6 +231,9 @@ struct Address;
 class AsyncThreads;
 #ifdef SW_USE_IOURING
 class Iouring;
+#endif
+#ifdef SW_USE_IOCP
+class Iocp;
 #endif
 namespace async {
 class ThreadPool;
@@ -254,17 +262,32 @@ typedef swoole::DataHead swDataHead;
 #if defined(SW_USE_JEMALLOC) || defined(SW_USE_TCMALLOC)
 #define sw_strdup swoole_strdup
 #define sw_strndup swoole_strndup
-#else
-#define sw_strdup strdup
-#define sw_strndup strndup
 #endif
 
 /** always return less than size, zero termination  */
+#ifdef __GNUC__
 size_t sw_snprintf(char *buf, size_t size, const char *format, ...) __attribute__((format(printf, 3, 4)));
+#else
+size_t sw_snprintf(char *buf, size_t size, const char *format, ...);
+#endif
 size_t sw_vsnprintf(char *buf, size_t size, const char *format, va_list args);
 int sw_printf(const char *format, ...);
+bool sw_wait_for(const std::function<bool()> &fn, int timeout_ms);
 
-#define sw_memset_zero(s, n) memset(s, '\0', n)
+static inline long sw_atol(const char *str) {
+    return std::strtol(str, nullptr, 10);
+}
+
+static inline int sw_atoi(const char *str) {
+    return static_cast<int>(sw_atol(str));
+}
+
+static inline void sw_memset_zero(void *s, size_t n) {
+    memset(s, 0, n);
+}
+
+#define sw_unset_bit(val, bit) val &= ~bit
+#define sw_set_bit(val, bit) val |= bit
 
 static inline int sw_mem_equal(const void *v1, size_t s1, const void *v2, size_t s2) {
     return s1 == s2 && memcmp(v1, v2, s2) == 0;
@@ -273,7 +296,7 @@ static inline int sw_mem_equal(const void *v1, size_t s1, const void *v2, size_t
 static inline size_t swoole_strlcpy(char *dest, const char *src, size_t size) {
     const size_t len = strlen(src);
     if (size != 0) {
-        const size_t n = std::min(len, size - 1);
+        const size_t n = (std::min)(len, size - 1);
         memcpy(dest, src, n);
         dest[n] = '\0';
     }
@@ -289,6 +312,7 @@ static inline char *swoole_strdup(const char *s) {
     return p;
 }
 
+#ifndef _WIN32
 static inline char *swoole_strndup(const char *s, const size_t n) {
     char *p = static_cast<char *>(sw_malloc(n + 1));
     if (sw_likely(p)) {
@@ -296,6 +320,11 @@ static inline char *swoole_strndup(const char *s, const size_t n) {
     }
     return p;
 }
+#else
+// On Windows, swoole_strndup is provided by src/os/win32.cc (as sw_strndup)
+// and the strndup macro maps to it. Avoid duplicate definition here.
+#define swoole_strndup sw_strndup
+#endif
 
 /* string equal */
 static inline unsigned int swoole_streq(const char *str1, size_t len1, const char *str2, size_t len2) {
@@ -488,9 +517,6 @@ enum swTraverseOperation {
     SW_TRAVERSE_STOP = 2,
 };
 
-//-------------------------------------------------------------------------------
-#define sw_yield() sched_yield()
-
 //------------------------------Base--------------------------------
 #ifndef uchar
 typedef unsigned char uchar;
@@ -565,6 +591,7 @@ uint32_t swoole_common_divisor(uint32_t u, uint32_t v);
 int swoole_itoa(char *buf, long value);
 bool swoole_mkdir_recursive(const std::string &dir);
 
+int swoole_rand();
 int swoole_rand(int min, int max);
 int swoole_system_random(int min, int max);
 
@@ -578,8 +605,11 @@ int swoole_get_systemd_listen_fds();
 void swoole_init();
 void swoole_clean();
 void swoole_exit(int _status);
+#ifndef _WIN32
 pid_t swoole_fork(int flags);
 pid_t swoole_fork_exec(const std::function<void()> &child_fn);
+int swoole_get_available_cpu_num();
+#endif
 pid_t swoole_waitpid(pid_t _pid, int *_stat_loc, int _options);
 void swoole_thread_init(bool main_thread = false);
 void swoole_thread_clean(bool main_thread = false);
@@ -587,7 +617,10 @@ void swoole_redirect_stdout(int new_fd);
 void swoole_redirect_stdout(const char *file);
 int swoole_shell_exec(const char *command, pid_t *pid, bool get_error_stream);
 int swoole_daemon(int nochdir, int noclose);
+bool swoole_is_root_user();
+void swoole_set_isolation(const std::string &group_, const std::string &user_, const std::string &chroot_);
 bool swoole_set_task_tmpdir(const std::string &dir);
+void swoole_set_process_death_signal(int signal);
 const std::string &swoole_get_task_tmpdir();
 int swoole_tmpfile(char *filename);
 
@@ -597,6 +630,11 @@ int swoole_tmpfile(char *filename);
 #include <sys/cpuset.h>
 #include <pthread_np.h>
 typedef cpuset_t cpu_set_t;
+#elif defined(_WIN32)
+// Windows CPU affinity uses DWORD_PTR bitmask, provide compatibility typedef
+typedef struct {
+    unsigned long __bits[16];  // support up to 1024 CPUs
+} cpu_set_t;
 #endif
 int swoole_set_cpu_affinity(cpu_set_t *set);
 int swoole_get_cpu_affinity(cpu_set_t *set);
@@ -615,7 +653,7 @@ typedef swReturnCode ReturnCode;
 typedef swResultCode ResultCode;
 
 struct Event {
-    int fd;
+    swSocketFd fd;
     int16_t reactor_id;
     FdType type;
     network::Socket *socket;
@@ -661,6 +699,9 @@ struct ThreadGlobal {
     AsyncThreads *async_threads;
 #ifdef SW_USE_IOURING
     Iouring *iouring;
+#endif
+#ifdef SW_USE_IOCP
+    Iocp *iocp;
 #endif
     bool signal_blocking_all;
 };
@@ -733,6 +774,7 @@ struct Global {
     long trace_flags;
 
     void (*fatal_error)(int code, const char *str, ...);
+    void (*print_backtrace)();
 
     //-----------------------[System]--------------------------
     uint16_t cpu_num;
@@ -774,7 +816,7 @@ struct Global {
 };
 
 std::string dirname(const std::string &file);
-int hook_add(void **hooks, int type, const Callback &func, int push_back);
+void hook_add(void **hooks, int type, const Callback &func, int push_back);
 void hook_call(void **hooks, int type, void *arg);
 double microtime();
 void realtime_get(timespec *time);
@@ -841,6 +883,52 @@ SW_API void swoole_name_resolver_each(
 SW_API std::string swoole_name_resolver_lookup(const std::string &host_name, swoole::NameResolver::Context *ctx);
 SW_API int swoole_get_log_level();
 SW_API FILE *swoole_get_stdout_stream();
+
+enum swEventInitFlag {
+    SW_EVENTLOOP_WAIT_EXIT = 1,
+};
+
+/**
+ * manually_trigger:
+ * Once enabled, the timer will no longer be triggered by event polling or the operating system's timer;
+ * instead, it will be managed directly at the user space.
+ */
+SW_API swoole::Timer *swoole_timer_create(bool manually_trigger = false);
+SW_API long swoole_timer_after(long ms, const swoole::TimerCallback &callback, void *private_data = nullptr);
+SW_API long swoole_timer_tick(long ms, const swoole::TimerCallback &callback, void *private_data = nullptr);
+SW_API swoole::TimerNode *swoole_timer_add(double ms,
+                                           bool persistent,
+                                           const swoole::TimerCallback &callback,
+                                           void *private_data = nullptr);
+SW_API swoole::TimerNode *swoole_timer_add(long ms,
+                                           bool persistent,
+                                           const swoole::TimerCallback &callback,
+                                           void *private_data = nullptr);
+SW_API bool swoole_timer_del(swoole::TimerNode *tnode);
+SW_API bool swoole_timer_exists(long timer_id);
+SW_API void swoole_timer_delay(swoole::TimerNode *tnode, long delay_ms);
+SW_API swoole::TimerNode *swoole_timer_get(long timer_id);
+SW_API bool swoole_timer_clear(long timer_id);
+SW_API void swoole_timer_free();
+SW_API void swoole_timer_select();
+SW_API int64_t swoole_timer_get_next_msec();
+SW_API bool swoole_timer_is_available();
+
+SW_API int swoole_event_init(int flags);
+SW_API int swoole_event_add(swoole::network::Socket *socket, int events);
+SW_API int swoole_event_set(swoole::network::Socket *socket, int events);
+SW_API int swoole_event_add_or_update(swoole::network::Socket *socket, int event);
+SW_API int swoole_event_del(swoole::network::Socket *socket);
+SW_API void swoole_event_defer(const swoole::Callback &cb, void *private_data);
+SW_API ssize_t swoole_event_write(swoole::network::Socket *socket, const void *data, size_t len);
+SW_API ssize_t swoole_event_writev(swoole::network::Socket *socket, const iovec *iov, size_t iovcnt);
+SW_API swoole::network::Socket *swoole_event_get_socket(int fd);
+SW_API int swoole_event_wait();
+SW_API int swoole_event_free();
+SW_API void swoole_event_set_handler(int fd_type, int event, swoole::ReactorHandler handler);
+SW_API bool swoole_event_isset_handler(int fd_type, int event);
+SW_API bool swoole_event_is_available();
+SW_API bool swoole_event_is_running();
 
 static sw_inline swoole::String *sw_tg_buffer() {
     return SwooleTG.buffer_stack;

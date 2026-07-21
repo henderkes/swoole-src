@@ -17,7 +17,19 @@
 #include "swoole_file.h"
 
 int swoole_tmpfile(char *filename) {
-#if defined(HAVE_MKOSTEMP) && defined(HAVE_EPOLL)
+#if defined(_WIN32)
+    if (_mktemp_s(filename, strlen(filename) + 1) != 0) {
+        swoole_sys_warning("_mktemp_s('%s') failed", filename);
+        return SW_ERR;
+    }
+
+    // Use sw_open to create the temporary file with exclusive access
+    int tmp_fd = sw_open(filename, O_RDWR | O_CREAT | O_EXCL, 0644);
+    if (tmp_fd < 0) {
+        swoole_sys_warning("sw_open('%s') failed", filename);
+        return SW_ERR;
+    }
+#elif defined(HAVE_MKOSTEMP) && defined(HAVE_EPOLL)
     int tmp_fd = mkostemp(filename, O_WRONLY | O_CREAT);
 #else
     int tmp_fd = mkstemp(filename);
@@ -40,7 +52,7 @@ ssize_t file_get_size(FILE *fp) {
 
 ssize_t file_get_size(const std::string &filename) {
     File file(filename, File::READ);
-    if (!file.ready()) {
+    if (sw_unlikely(!file.ready())) {
         swoole_set_last_error(errno);
         return -1;
     }
@@ -62,13 +74,13 @@ ssize_t file_get_size(int fd) {
 
 std::shared_ptr<String> file_get_contents(const std::string &filename) {
     File fp(filename, O_RDONLY);
-    if (!fp.ready()) {
+    if (sw_unlikely(!fp.ready())) {
         swoole_sys_warning("open('%s') failed", filename.c_str());
         return nullptr;
     }
 
     ssize_t filesize = fp.get_size();
-    if (filesize < 0) {
+    if (sw_unlikely(filesize < 0)) {
         return nullptr;
     } else if (filesize == 0) {
         swoole_error_log(SW_LOG_TRACE, SW_ERROR_FILE_EMPTY, "file[%s] is empty", filename.c_str());
@@ -89,7 +101,7 @@ File make_tmpfile() {
     char *tmpfile = sw_tg_buffer()->str;
     size_t l = swoole_strlcpy(tmpfile, SwooleG.task_tmpfile.c_str(), SW_TASK_TMP_PATH_SIZE);
     int tmp_fd = swoole_tmpfile(tmpfile);
-    if (tmp_fd < 0) {
+    if (sw_unlikely(tmp_fd < 0)) {
         return File(-1);
     } else {
         return {tmp_fd, std::string(tmpfile, l)};
@@ -106,7 +118,7 @@ bool file_put_contents(const std::string &filename, const char *content, size_t 
         return false;
     }
     File file(filename, O_WRONLY | O_TRUNC | O_CREAT, 0666);
-    if (!file.ready()) {
+    if (sw_unlikely(!file.ready())) {
         swoole_sys_warning("open('%s') failed", filename.c_str());
         return false;
     }
@@ -114,7 +126,7 @@ bool file_put_contents(const std::string &filename, const char *content, size_t 
 }
 
 bool file_exists(const std::string &filename) {
-    return access(filename.c_str(), F_OK) == 0;
+    return sw_access(filename.c_str(), F_OK) == 0;
 }
 
 File::File(const std::string &path, int oflags) {
@@ -129,13 +141,19 @@ File::File(const std::string &path, int oflags, int mode) {
 
 bool File::open(const std::string &path, int oflags, int mode) {
     if (fd_ != -1) {
-        ::close(fd_);
+        sw_close_file(fd_);
     }
+
+#ifdef _WIN32
+    fd_ = sw_open(path.c_str(), oflags, mode);
+#else
     if (oflags & CREATE) {
         fd_ = ::open(path.c_str(), oflags, mode == 0 ? 0644 : mode);
     } else {
         fd_ = ::open(path.c_str(), oflags);
     }
+#endif
+
     path_ = path;
     flags_ = oflags;
     return ready();
@@ -147,7 +165,7 @@ bool File::close() {
     }
     int tmp_fd = fd_;
     fd_ = -1;
-    return ::close(tmp_fd) == 0;
+    return sw_close_file(tmp_fd) == 0;
 }
 
 bool File::stat(FileStatus *_stat) const {
@@ -160,7 +178,7 @@ bool File::stat(FileStatus *_stat) const {
 
 File::~File() {
     if (fd_ >= 0) {
-        ::close(fd_);
+        sw_close_file(fd_);
     }
 }
 
@@ -217,10 +235,13 @@ size_t File::read_all(void *buf, size_t len) const {
     return read_bytes;
 }
 
-ssize_t File::read_line(void *__buf, size_t __n) const {
-    char *buf = (char *) __buf;
+ssize_t File::read_line(void *_buf, size_t _n) const {
+    if (sw_unlikely(_n <= 1)) {
+        return 0;
+    }
+    char *buf = (char *) _buf;
     auto offset = get_offset();
-    ssize_t read_bytes = read(buf, __n - 1);
+    ssize_t read_bytes = read(buf, _n - 1);
     if (read_bytes <= 0) {
         return read_bytes;
     }
@@ -232,7 +253,7 @@ ssize_t File::read_line(void *__buf, size_t __n) const {
         }
     }
     buf[read_bytes] = '\0';
-    set_offset(offset + read_bytes + 1);
+    set_offset(offset + read_bytes);
     return read_bytes;
 }
 
@@ -244,9 +265,7 @@ std::shared_ptr<String> File::read_content() const {
         if (n <= 0) {
             break;
         }
-        if (!data->grow((size_t) n)) {
-            break;
-        }
+        data->grow((size_t) n);
     }
     return data;
 }

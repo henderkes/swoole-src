@@ -13,8 +13,9 @@
  | Author: NathanFreeman  <mariasocute@163.com>                         |
  +----------------------------------------------------------------------+
  */
+
 #include "swoole_file.h"
-#include "swoole_coroutine_c_api.h"
+#include "swoole_coroutine_api.h"
 
 namespace swoole {
 AsyncFile::AsyncFile(const std::string &path, int flags, int mode) {
@@ -32,7 +33,7 @@ bool AsyncFile::open(const std::string &path, int flags, mode_t mode) {
     mode_ = mode;
     path_ = path;
     fd = swoole_coroutine_open(path.c_str(), flags, mode);
-    return fd > 0;
+    return fd >= 0;
 }
 
 bool AsyncFile::close() {
@@ -40,7 +41,9 @@ bool AsyncFile::close() {
         return false;
     }
 
-    return swoole_coroutine_close(fd) == 0;
+    int tmp_fd = fd;
+    fd = -1;
+    return swoole_coroutine_close(tmp_fd) == 0;
 }
 
 ssize_t AsyncFile::read(void *buf, size_t count) const {

@@ -14,13 +14,12 @@
   +----------------------------------------------------------------------+
 */
 
-#include "swoole.h"
 #include "swoole_socket.h"
 #include "swoole_signal.h"
 #include "swoole_reactor.h"
-#include "swoole_api.h"
-#include "swoole_c_api.h"
 #include "swoole_timer.h"
+
+#include "swoole_api.h"
 
 namespace swoole {
 using network::Socket;
@@ -41,7 +40,11 @@ ReactorImpl *make_reactor_epoll(Reactor *_reactor, int max_events);
 ReactorImpl *make_reactor_kqueue(Reactor *_reactor, int max_events);
 #endif
 
+#if defined(_WIN32) && defined(SW_USE_IOCP)
+ReactorImpl *make_reactor_iocp(Reactor *_reactor, int max_events);
+#else
 ReactorImpl *make_reactor_poll(Reactor *_reactor, int max_events);
+#endif
 
 void ReactorImpl::after_removal_failure(const Socket *_socket) const {
     if (!_socket->silent_remove) {
@@ -59,7 +62,9 @@ void ReactorImpl::after_removal_failure(const Socket *_socket) const {
 
 Reactor::Reactor(int max_event, Type _type) {
     if (_type == TYPE_AUTO) {
-#ifdef HAVE_EPOLL
+#if defined(_WIN32) && defined(SW_USE_IOCP)
+        type_ = TYPE_IOCP;
+#elif defined(HAVE_EPOLL)
         type_ = TYPE_EPOLL;
 #else
         type_ = TYPE_POLL;
@@ -78,6 +83,11 @@ Reactor::Reactor(int max_event, Type _type) {
     }
 
     switch (type_) {
+#if defined(_WIN32) && defined(SW_USE_IOCP)
+    case TYPE_IOCP:
+        impl = make_reactor_iocp(this, max_event);
+        break;
+#endif
 #ifdef HAVE_EPOLL
     case TYPE_EPOLL:
         impl = make_reactor_epoll(this, max_event);
@@ -88,17 +98,22 @@ Reactor::Reactor(int max_event, Type _type) {
         impl = make_reactor_kqueue(this, max_event);
         break;
 #endif
+#if defined(_WIN32) && defined(SW_USE_IOCP)
+    default:
+        impl = make_reactor_iocp(this, max_event);
+        break;
+#else
     default:
         impl = make_reactor_poll(this, max_event);
         break;
+#endif
     }
 
-    if (!impl->ready()) {
-        running = false;
+    ready_ = impl->ready();
+    if (!ready_) {
         return;
     }
 
-    running = true;
     timeout_msec = -1;
     idle_task = {};
     future_task = {};
@@ -131,9 +146,11 @@ Reactor::Reactor(int max_event, Type _type) {
         }
     });
 
+#ifndef _WIN32
     if (swoole_is_main_thread()) {
         set_end_callback(PRIORITY_SIGNAL_CALLBACK, [](Reactor *) { swoole_signal_dispatch(); });
     }
+#endif
 
     set_end_callback(PRIORITY_TRY_EXIT, [](Reactor *reactor) {
         if (reactor->wait_exit && reactor->if_exit()) {
@@ -164,6 +181,8 @@ void Reactor::set_handler(const int fd_type, const int event, const ReactorHandl
     } else if (isset_error_event(event)) {
         error_handler[fd_type] = handler;
     } else {
+        // Reactor users are expected to pass exactly one event class here.
+        // Invalid values are treated as a programmer error and kept under assert.
         assert(0);
     }
 }
@@ -188,6 +207,36 @@ bool Reactor::if_exit() {
         }
     }
     return true;
+}
+
+int16_t translate_events_to_poll(int events) {
+    int16_t poll_events = 0;
+
+    if (events & SW_EVENT_READ) {
+        poll_events |= POLLIN;
+    }
+    if (events & SW_EVENT_WRITE) {
+        poll_events |= POLLOUT;
+    }
+
+    return poll_events;
+}
+
+int translate_events_from_poll(int16_t events) {
+    int sw_events = 0;
+
+    if (events & POLLIN) {
+        sw_events |= SW_EVENT_READ;
+    }
+    if (events & POLLOUT) {
+        sw_events |= SW_EVENT_WRITE;
+    }
+    // ignore ERR and HUP, because event is already processed at IN and OUT handler.
+    if ((events & POLLERR || events & POLLHUP) && !(events & POLLIN || events & POLLOUT)) {
+        sw_events |= SW_EVENT_ERROR;
+    }
+
+    return sw_events;
 }
 
 int Reactor::_close(Reactor *reactor, Socket *socket) {
@@ -220,11 +269,9 @@ ssize_t Reactor::write_func(const Reactor *reactor,
 
     if (Buffer::empty(buffer)) {
         ssize_t retval;
-#ifdef SW_USE_OPENSSL
         if (socket->ssl_send_) {
             goto _alloc_buffer;
         }
-#endif
     _do_send:
         retval = send_fn();
 
@@ -285,12 +332,10 @@ ssize_t Reactor::_write(Reactor *reactor, Socket *socket, const void *buf, size_
 }
 
 ssize_t Reactor::_writev(Reactor *reactor, Socket *socket, const iovec *iov, size_t iovcnt) {
-#ifdef SW_USE_OPENSSL
     if (socket->ssl) {
         swoole_error_log(SW_LOG_WARNING, SW_ERROR_OPERATION_NOT_SUPPORT, "does not support SSL");
         return SW_ERR;
     }
-#endif
 
     ssize_t send_bytes = 0;
     size_t n = 0;
@@ -366,20 +411,20 @@ void Reactor::add_destroy_callback(const Callback &cb, void *data) {
     destroy_callbacks.append(cb, data);
 }
 
-void Reactor::set_end_callback(const EndCallback id, const std::function<void(Reactor *)> &fn) {
-    end_callbacks[id] = fn;
+void Reactor::set_end_callback(const EndCallback _id, const std::function<void(Reactor *)> &fn) {
+    end_callbacks[_id] = fn;
 }
 
-void Reactor::erase_end_callback(const EndCallback id) {
-    end_callbacks.erase(id);
+void Reactor::erase_end_callback(const EndCallback _id) {
+    end_callbacks.erase(_id);
 }
 
 /**
  * Returns false, the reactor cannot be exited, the next condition is skipped
  * Returns true, the reactor can exit and will continue to execute the next conditional function
  */
-void Reactor::set_exit_condition(ExitCondition id, const std::function<bool(Reactor *, size_t &)> &fn) {
-    exit_conditions[id] = fn;
+void Reactor::set_exit_condition(const ExitCondition _id, const std::function<bool(Reactor *, size_t &)> &fn) {
+    exit_conditions[_id] = fn;
 }
 
 void Reactor::defer(const Callback &cb, void *data) {

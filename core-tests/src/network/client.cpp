@@ -71,7 +71,7 @@ static void test_sync_client_dgram(const char *host, int port, enum swSocketType
     char buf[128];
     pid_t pid;
 
-    Mutex *lock = new Mutex(Mutex::PROCESS_SHARED);
+    Mutex *lock = new Mutex(true);
     lock->lock();
 
     Process proc([&](Process *proc) {
@@ -401,7 +401,7 @@ TEST(client, sleep_2) {
         swoole_timer_after(10, [cli, server_pid](auto _1, auto _2) {
             cli->sleep();
             DEBUG() << "Client is sleeping...\n";
-            swoole_timer_after(15, [cli, server_pid](auto _1, auto _2) {
+            swoole_timer_after(15, [cli](auto _1, auto _2) {
                 cli->wakeup();
                 DEBUG() << "Client woke up, closing connection...\n";
             });
@@ -626,7 +626,7 @@ TEST(client, async_connect_timeout) {
 static void test_async_client_dgram(const char *host, int port, enum swSocketType type) {
     pid_t pid;
 
-    Mutex *lock = new Mutex(Mutex::PROCESS_SHARED);
+    Mutex *lock = new Mutex(true);
     lock->lock();
 
     Process proc([&](Process *proc) {
@@ -755,7 +755,39 @@ TEST(client, shutdown_all) {
     ASSERT_EQ(retval, 0);
 }
 
-#ifdef SW_USE_OPENSSL
+TEST(client, shutdown_all_state) {
+    signal(SIGPIPE, SIG_IGN);
+    mutex m;
+    m.lock();
+    int port = swoole::test::get_random_port();
+
+    thread server_thread([&m, port]() {
+        auto server = swoole::make_server_socket(SW_SOCK_TCP, TEST_HOST, port);
+        m.unlock();
+        ASSERT_NE(server, nullptr);
+        server->set_block();
+
+        auto client_sock = server->accept();
+        ASSERT_NE(client_sock, nullptr);
+        char buf[16];
+        client_sock->recv(buf, sizeof(buf), 0);
+        client_sock->free();
+        server->free();
+    });
+
+    Client cli(SW_SOCK_TCP, false);
+    m.lock();
+    m.unlock();
+    ASSERT_EQ(cli.connect(TEST_HOST, port, 1, 0), SW_OK);
+    ASSERT_EQ(cli.shutdown(SHUT_RDWR), SW_OK);
+    ASSERT_EQ(cli.shutdown(SHUT_RD), SW_ERR);
+    ASSERT_EQ(cli.shutdown(SHUT_WR), SW_ERR);
+    ASSERT_EQ(cli.shutdown(SHUT_RDWR), SW_ERR);
+    cli.close();
+
+    server_thread.join();
+}
+
 static void test_ssl_http_get() {
     bool connected = false;
     bool closed = false;
@@ -984,11 +1016,11 @@ TEST(client, ssl) {
 
     auto req = swoole::test::http_get_request(TEST_HTTP_DOMAIN, "/");
 
-    constexpr off_t offset1 = 87;
+    constexpr off_t offset1 = TEST_WRITEV_OFFSET;
     iovec wr_iov[2];
     wr_iov[0].iov_base = (void *) req.c_str();
     wr_iov[0].iov_len = offset1;
-    wr_iov[1].iov_base = (void *) req.c_str() + offset1;
+    wr_iov[1].iov_base = (char *) req.c_str() + offset1;
     wr_iov[1].iov_len = req.length() - offset1;
 
     swoole::network::IOVector wr_vec(wr_iov, 2);
@@ -999,7 +1031,7 @@ TEST(client, ssl) {
         sw_tg_buffer()->extend(1024 * 1024);
     }
 
-    constexpr off_t offset2 = 1949;
+    constexpr off_t offset2 = TEST_READV_OFFSET;
     iovec rd_iov[2];
     rd_iov[0].iov_base = sw_tg_buffer()->str;
     rd_iov[0].iov_len = offset2;
@@ -1014,7 +1046,6 @@ TEST(client, ssl) {
 
     ASSERT_TRUE(sw_tg_buffer()->contains(TEST_HTTPS_EXPECT));
 }
-#endif
 
 TEST(client, fail) {
     Client c(static_cast<swSocketType>(SW_SOCK_RAW6 + 1), false);
@@ -1059,4 +1090,13 @@ TEST(client, ssl_recv_timeout) {
 
     ASSERT_EQ(c.connect(TEST_HTTP_DOMAIN, 443, 1.0), SW_OK);
     test_recv_timeout(c);
+}
+
+TEST(client, sync_nonblock) {
+    Client cli(SW_SOCK_TCP, false);
+    ASSERT_NE(cli.socket, nullptr);
+    auto rv = cli.connect(TEST_HTTP_DOMAIN, 80, -1, 1);
+    ASSERT_EQ(rv, -1);
+    ASSERT_EQ(errno, EINPROGRESS);
+    ASSERT_TRUE(cli.async_connect);
 }

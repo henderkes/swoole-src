@@ -14,7 +14,6 @@
  +----------------------------------------------------------------------+
  */
 
-#include "swoole_api.h"
 #include "swoole_socket.h"
 #include "swoole_reactor.h"
 #include "swoole_pipe.h"
@@ -27,6 +26,7 @@
 #include <unordered_map>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <mutex>
 #include <queue>
 #include <system_error>
@@ -92,79 +92,126 @@ class ThreadPool {
     }
 
     bool is_running() const {
-        return running;
+        return running.load(std::memory_order_acquire);
     }
 
     bool start() {
-        running = true;
+        running.store(true, std::memory_order_release);
         current_task_id = 0;
         for (size_t i = 0; i < core_worker_num; i++) {
             create_thread(true);
+        }
+        if (get_worker_num() != core_worker_num) {
+            shutdown();
+            return false;
         }
         return true;
     }
 
     bool shutdown() {
-        if (!running) {
+        if (!running.exchange(false, std::memory_order_acq_rel)) {
             return false;
         }
 
-        event_mutex.lock();
-        running = false;
-        event_mutex.unlock();
         _cv.notify_all();
 
-        for (auto &i : threads) {
+        std::unordered_map<std::thread::id, std::thread *> shutdown_threads;
+        {
+            std::lock_guard<std::mutex> lock(threads_mutex);
+            shutdown_threads.swap(threads);
+        }
+
+        for (auto &i : shutdown_threads) {
             std::thread *_thread = i.second;
             if (_thread->joinable()) {
                 _thread->join();
             }
             delete _thread;
         }
-        threads.clear();
 
         return true;
     }
 
     void schedule() {
-        if (n_waiting == 0 && threads.size() < worker_num && max_wait_time > 0) {
-            double _max_wait_time = queue_.get_max_wait_time();
-            if (_max_wait_time > max_wait_time) {
-                size_t n = 1;
-                /**
-                 * maybe we can find a better strategy
-                 */
-                if (threads.size() + n > worker_num) {
-                    n = worker_num - threads.size();
-                }
-                swoole_trace_log(SW_TRACE_AIO,
-                                 "Create %zu thread due to wait %fs, we will have %zu threads",
-                                 n,
-                                 _max_wait_time,
-                                 threads.size() + n);
-                while (n--) {
-                    create_thread();
-                }
-            }
+        const size_t thread_count = get_worker_num();
+        if (thread_count >= worker_num || queue_.empty()) {
+            return;
+        }
+
+        const size_t idle_worker_num = n_waiting.load(std::memory_order_acquire);
+        const size_t queue_size = queue_.count();
+        const bool insufficient_idle_workers = queue_size > idle_worker_num;
+        const double queue_wait_time = queue_.get_max_wait_time();
+        const bool waited_too_long = max_wait_time > 0 && queue_wait_time > max_wait_time;
+        if (!insufficient_idle_workers && !waited_too_long) {
+            return;
+        }
+
+        size_t n = insufficient_idle_workers ? queue_size - idle_worker_num : 1;
+        n = SW_MIN(n, worker_num - thread_count);
+        scale_up_count.fetch_add(1, std::memory_order_acq_rel);
+        swoole_trace_log(SW_TRACE_AIO,
+                         "Create %zu thread due to queue_size=%zu, idle_workers=%zu, wait=%fs, we will have %zu "
+                         "threads",
+                         n,
+                         queue_size,
+                         idle_worker_num,
+                         queue_wait_time,
+                         thread_count + n);
+        while (n--) {
+            create_thread();
         }
     }
 
     AsyncEvent *dispatch(const AsyncEvent *request) {
         auto _event_copy = new AsyncEvent(*request);
-        event_mutex.lock();
-        schedule();
+        std::unique_lock<std::mutex> lock(event_mutex);
+        if (!running.load(std::memory_order_acquire)) {
+            delete _event_copy;
+            return nullptr;
+        }
         _event_copy->task_id = current_task_id++;
         _event_copy->timestamp = microtime();
         _event_copy->pipe_socket = SwooleTG.async_threads->write_socket;
         queue_.push(_event_copy);
-        event_mutex.unlock();
+        schedule();
+        lock.unlock();
         _cv.notify_one();
         swoole_debug("push and notify one: %f", microtime());
         return _event_copy;
     }
 
     size_t get_worker_num() const {
+        std::lock_guard<std::mutex> lock(threads_mutex);
         return threads.size();
+    }
+
+    size_t get_idle_worker_num() const {
+        return n_waiting.load(std::memory_order_acquire);
+    }
+
+    size_t get_closing_num() const {
+        return n_closing.load(std::memory_order_acquire);
+    }
+
+    size_t get_peak_worker_num() const {
+        return peak_worker_num.load(std::memory_order_acquire);
+    }
+
+    size_t get_created_worker_num() const {
+        return created_worker_num.load(std::memory_order_acquire);
+    }
+
+    size_t get_released_worker_num() const {
+        return released_worker_num.load(std::memory_order_acquire);
+    }
+
+    size_t get_scale_up_count() const {
+        return scale_up_count.load(std::memory_order_acquire);
+    }
+
+    size_t get_scale_down_count() const {
+        return scale_down_count.load(std::memory_order_acquire);
     }
 
     size_t get_queue_size() {
@@ -173,26 +220,35 @@ class ThreadPool {
     }
 
     void release_thread(std::thread::id tid) {
-        auto i = threads.find(tid);
-        if (i == threads.end()) {
-            swoole_warning("AIO thread#%s is missing", swoole_thread_id_to_str(tid).c_str());
-            return;
-        }
-        std::thread *_thread = i->second;
+        std::thread *_thread = nullptr;
+        do {
+            std::lock_guard<std::mutex> lock(threads_mutex);
+            auto i = threads.find(tid);
+            if (i == threads.end()) {
+                swoole_warning("AIO thread#%s is missing", swoole_thread_id_to_str(tid).c_str());
+                return;
+            }
+            _thread = i->second;
+            threads.erase(i);
+        } while (0);
+
+        released_worker_num.fetch_add(1, std::memory_order_acq_rel);
+        scale_down_count.fetch_add(1, std::memory_order_acq_rel);
         swoole_trace_log(SW_TRACE_AIO,
                          "release idle thread#%s, we have %zu now",
                          swoole_thread_id_to_str(tid).c_str(),
-                         threads.size() - 1);
+                         get_worker_num());
         if (_thread->joinable()) {
             _thread->join();
         }
-        threads.erase(i);
         delete _thread;
     }
 
     static void release_callback(AsyncEvent *event) {
         auto *tid = static_cast<std::thread::id *>(event->object);
-        SwooleTG.async_threads->pool->release_thread(*tid);
+        auto pool = SwooleTG.async_threads->pool;
+        pool->release_thread(*tid);
+        pool->n_closing.fetch_sub(1, std::memory_order_acq_rel);
         delete tid;
         // balance
         SwooleTG.async_threads->task_num++;
@@ -205,39 +261,65 @@ class ThreadPool {
   private:
     void create_thread(bool is_core_worker = false);
     void main_func(bool is_core_worker);
+    static bool send_event(AsyncEvent *event);
 
     size_t core_worker_num;
     size_t worker_num;
     double max_wait_time;
     double max_idle_time;
 
-    bool running;
+    std::atomic_bool running{false};
 
     std::atomic<size_t> n_waiting{0};
     std::atomic<size_t> n_closing{0};
+    std::atomic<size_t> peak_worker_num{0};
+    std::atomic<size_t> created_worker_num{0};
+    std::atomic<size_t> released_worker_num{0};
+    std::atomic<size_t> scale_up_count{0};
+    std::atomic<size_t> scale_down_count{0};
     size_t current_task_id = 0;
     std::unordered_map<std::thread::id, std::thread *> threads;
+    mutable std::mutex threads_mutex;
     EventQueue queue_;
     std::mutex event_mutex;
     std::condition_variable _cv;
 };
 
+bool ThreadPool::send_event(AsyncEvent *event) {
+    AsyncEvent *completed_event = event;
+    size_t written = 0;
+    auto *buffer = reinterpret_cast<const char *>(&completed_event);
+    while (written < sizeof(completed_event)) {
+        ssize_t n = event->pipe_socket->write_sync(buffer + written, sizeof(completed_event) - written);
+        if (n <= 0) {
+            swoole_sys_warning("sendto swoole_aio_pipe_write failed");
+            return false;
+        }
+        written += n;
+    }
+    return true;
+}
+
 void ThreadPool::main_func(const bool is_core_worker) {
     bool exit_flag = false;
     swoole_thread_init(false);
 
-    while (running) {
+    const auto idle_timeout =
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::duration<double>(max_idle_time));
+    const auto safe_idle_timeout = idle_timeout.count() > 0 ? idle_timeout : std::chrono::microseconds(1);
+
+    while (running.load(std::memory_order_acquire)) {
         bool timeout = false;
         std::unique_lock<std::mutex> lock(event_mutex);
-        ++n_waiting;
+        n_waiting.fetch_add(1, std::memory_order_acq_rel);
         if (is_core_worker || max_idle_time <= 0) {
-            _cv.wait(lock, [this] { return !queue_.empty() || !running; });
+            _cv.wait(lock, [this] { return !queue_.empty() || !running.load(std::memory_order_acquire); });
         } else {
-            timeout = !_cv.wait_for(lock,
-                                    std::chrono::microseconds(static_cast<long>(max_idle_time) * 1000 * 1000),
-                                    [this] { return !queue_.empty() || !running; });
+            timeout = !_cv.wait_for(lock, safe_idle_timeout, [this] {
+                return !queue_.empty() || !running.load(std::memory_order_acquire);
+            });
         }
-        --n_waiting;
+        n_waiting.fetch_sub(1, std::memory_order_acq_rel);
 
         AsyncEvent *event = queue_.pop();
         lock.unlock();
@@ -260,13 +342,14 @@ void ThreadPool::main_func(const bool is_core_worker) {
                              event->error);
 
         _send_event:
-            if (event->pipe_socket->write_sync(&event, sizeof(event)) <= 0) {
-                swoole_sys_warning("sendto swoole_aio_pipe_write failed");
+            if (!send_event(event)) {
                 delete event;
+                if (exit_flag) {
+                    n_closing.fetch_sub(1, std::memory_order_acq_rel);
+                }
             }
             // exit
             if (exit_flag) {
-                --n_closing;
                 break;
             }
         } else if (timeout) {
@@ -275,13 +358,13 @@ void ThreadPool::main_func(const bool is_core_worker) {
                 continue;
             }
             /* notifies the main thread to release this thread */
-            event = new AsyncEvent;
+            event = new AsyncEvent{};
             event->object = new std::thread::id(std::this_thread::get_id());
             event->callback = release_callback;
             event->pipe_socket = SwooleG.aio_default_socket;
             event->canceled = false;
 
-            ++n_closing;
+            n_closing.fetch_add(1, std::memory_order_acq_rel);
             exit_flag = true;
             goto _send_event;
         }
@@ -292,7 +375,13 @@ void ThreadPool::main_func(const bool is_core_worker) {
 void ThreadPool::create_thread(const bool is_core_worker) {
     try {
         auto *_thread = new std::thread([this, is_core_worker]() { main_func(is_core_worker); });
+        std::lock_guard<std::mutex> lock(threads_mutex);
         threads[_thread->get_id()] = _thread;
+        const size_t thread_count = threads.size();
+        created_worker_num.fetch_add(1, std::memory_order_acq_rel);
+        if (thread_count > peak_worker_num.load(std::memory_order_relaxed)) {
+            peak_worker_num.store(thread_count, std::memory_order_release);
+        }
     } catch (const std::system_error &e) {
         swoole_sys_notice("create aio thread failed, please check your system configuration or adjust aio_worker_num");
     }
@@ -313,19 +402,33 @@ AsyncEvent *dispatch(const AsyncEvent *request) {
 }  // namespace async
 
 int AsyncThreads::callback(Reactor *reactor, Event *event) {
-    AsyncEvent *events[SW_AIO_EVENT_NUM];
-    ssize_t n = event->socket->read(events, sizeof(AsyncEvent *) * SW_AIO_EVENT_NUM);
-    if (n < 0) {
+    AsyncThreads *async_threads = SwooleTG.async_threads;
+    char *buffer = reinterpret_cast<char *>(async_threads->completed_events);
+    const size_t buffer_size = sizeof(async_threads->completed_events);
+    ssize_t n = event->socket->read(buffer + async_threads->completed_event_bytes,
+                                    buffer_size - async_threads->completed_event_bytes);
+    if (sw_unlikely(n < 0)) {
         swoole_sys_warning("read() aio events failed");
         return SW_ERR;
+    } else if (sw_unlikely(n == 0)) {
+        swoole_throw_error(SW_ERROR_SOCKET_CLOSED);
     }
-    for (size_t i = 0; i < n / sizeof(AsyncEvent *); i++) {
-        AsyncEvent *_event = events[i];
+
+    async_threads->completed_event_bytes += n;
+    const size_t event_num = async_threads->completed_event_bytes / sizeof(AsyncEvent *);
+    for (size_t i = 0; i < event_num; i++) {
+        AsyncEvent *_event = async_threads->completed_events[i];
         if (!_event->canceled) {
             _event->callback(_event);
         }
-        SwooleTG.async_threads->task_num--;
+        async_threads->task_num--;
         delete _event;
+    }
+
+    const size_t completed_bytes = event_num * sizeof(AsyncEvent *);
+    async_threads->completed_event_bytes -= completed_bytes;
+    if (async_threads->completed_event_bytes > 0) {
+        memmove(buffer, buffer + completed_bytes, async_threads->completed_event_bytes);
     }
 
     return SW_OK;
@@ -333,6 +436,34 @@ int AsyncThreads::callback(Reactor *reactor, Event *event) {
 
 size_t AsyncThreads::get_worker_num() const {
     return pool ? pool->get_worker_num() : 0;
+}
+
+size_t AsyncThreads::get_idle_worker_num() const {
+    return pool ? pool->get_idle_worker_num() : 0;
+}
+
+size_t AsyncThreads::get_pending_release_worker_num() const {
+    return pool ? pool->get_closing_num() : 0;
+}
+
+size_t AsyncThreads::get_peak_worker_num() const {
+    return pool ? pool->get_peak_worker_num() : 0;
+}
+
+size_t AsyncThreads::get_created_worker_num() const {
+    return pool ? pool->get_created_worker_num() : 0;
+}
+
+size_t AsyncThreads::get_released_worker_num() const {
+    return pool ? pool->get_released_worker_num() : 0;
+}
+
+size_t AsyncThreads::get_scale_up_count() const {
+    return pool ? pool->get_scale_up_count() : 0;
+}
+
+size_t AsyncThreads::get_scale_down_count() const {
+    return pool ? pool->get_scale_down_count() : 0;
 }
 
 size_t AsyncThreads::get_queue_size() const {
@@ -351,7 +482,12 @@ AsyncThreads::AsyncThreads() {
         throw Exception(SW_ERROR_WRONG_OPERATION);
     }
 
-    pipe = new Pipe(false);
+    pipe =
+#ifdef _WIN32
+        new Pipe(false);
+#else
+        new UnixSocket(false, SOCK_STREAM);
+#endif
     if (!pipe->ready()) {
         delete pipe;
         pipe = nullptr;
@@ -364,7 +500,9 @@ AsyncThreads::AsyncThreads() {
     read_socket->fd_type = SW_FD_AIO;
     write_socket->fd_type = SW_FD_AIO;
 
-    swoole_event_add(read_socket, SW_EVENT_READ);
+    if (swoole_event_add(read_socket, SW_EVENT_READ) < 0) {
+        goto _cleanup_pipe;
+    }
 
     sw_reactor()->add_destroy_callback([](void *data) {
         if (!SwooleTG.async_threads) {
@@ -376,7 +514,8 @@ AsyncThreads::AsyncThreads() {
     });
 
     sw_reactor()->set_exit_condition(Reactor::EXIT_CONDITION_AIO_TASK, [](Reactor *reactor, size_t &event_num) -> bool {
-        if (SwooleTG.async_threads && SwooleTG.async_threads->task_num == 0) {
+        if (SwooleTG.async_threads && SwooleTG.async_threads->task_num == 0 &&
+            SwooleTG.async_threads->pool->get_closing_num() == 0) {
             event_num--;
         }
         return true;
@@ -388,13 +527,26 @@ AsyncThreads::AsyncThreads() {
             SwooleG.aio_core_worker_num, SwooleG.aio_worker_num, SwooleG.aio_max_wait_time, SwooleG.aio_max_idle_time);
     }
     if (!async_thread_pool->is_running()) {
-        async_thread_pool->start();
+        if (!async_thread_pool->start()) {
+            async_thread_lock.unlock();
+            swoole_event_del(read_socket);
+            goto _cleanup_pipe;
+        }
     }
     pool = async_thread_pool;
     async_thread_lock.unlock();
 
     SwooleG.aio_default_socket = write_socket;
     SwooleTG.async_threads = this;
+    return;
+
+_cleanup_pipe:
+    pipe->close();
+    read_socket = nullptr;
+    write_socket = nullptr;
+    delete pipe;
+    pipe = nullptr;
+    swoole_throw_error(SW_ERROR_SYSTEM_CALL_FAIL);
 }
 
 AsyncThreads::~AsyncThreads() {

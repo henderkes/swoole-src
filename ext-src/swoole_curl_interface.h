@@ -24,6 +24,34 @@ SW_EXTERN_C_BEGIN
 #include <curl/curl.h>
 #include <curl/multi.h>
 
+/**
+ * Since `swoole_runtime.cc` includes both `swoole_curl_interface.h` and `swoole_file_hook.h`, both of
+ * which define macros for `fread` and `fwrite`, a redefinition error occurs during compilation.
+ * To address this, the `SW_CURL_COROUTINE_FILE` macro is introduced as a conditional compilation switch.
+ * Since this macro is not defined in `swoole_runtime.cc`, the relevant logic will not be included during compilation,
+ * thus avoiding the conflict.
+ */
+#ifdef SW_CURL_COROUTINE_FILE
+#define fread swoole_coroutine_fread
+#define fwrite swoole_coroutine_fwrite
+#endif
+
+#define curl_easy_reset swoole_curl_easy_reset
+
+/* Cached class entry pointers for PHP curl extension classes.
+ * Initialized in swoole_native_curl_minit() via class table lookup. */
+extern zend_class_entry *php_curl_ce;
+extern zend_class_entry *php_curl_multi_ce;
+extern zend_class_entry *php_curl_share_ce;
+#if PHP_VERSION_ID >= 80500
+extern zend_class_entry *php_curl_share_persistent_ce;
+#endif
+extern zend_class_entry *php_curl_CURLFile_ce;
+extern zend_class_entry *php_curl_CURLStringFile_ce;
+
+extern zend_class_entry *swoole_coroutine_curl_handle_ce;
+extern zend_class_entry *swoole_coroutine_curl_multi_handle_ce;
+
 void swoole_native_curl_minit(int module_number);
 void swoole_native_curl_mshutdown();
 
@@ -50,12 +78,8 @@ PHP_FUNCTION(swoole_native_curl_multi_setopt);
 PHP_FUNCTION(swoole_native_curl_multi_getcontent);
 PHP_FUNCTION(swoole_native_curl_multi_info_read);
 PHP_FUNCTION(swoole_native_curl_multi_init);
-
-#if PHP_VERSION_ID >= 80400
+#if LIBCURL_VERSION_NUM >= 0x073E00
 PHP_FUNCTION(swoole_native_curl_upkeep);
-PHP_FUNCTION(swoole_native_curl_version);
-PHP_FUNCTION(swoole_native_curl_strerror);
-PHP_FUNCTION(swoole_native_curl_multi_strerror);
 #endif
 
 SW_EXTERN_C_END

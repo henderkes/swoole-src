@@ -16,7 +16,6 @@
  +----------------------------------------------------------------------+
  */
 
-#include "swoole.h"
 #include "swoole_string.h"
 #include "swoole_socket.h"
 #include "swoole_protocol.h"
@@ -37,7 +36,6 @@ ssize_t Protocol::default_length_func(const Protocol *protocol, network::Socket 
     uint16_t length_offset = protocol->package_length_offset;
     uint8_t package_length_size =
         protocol->get_package_length_size ? protocol->get_package_length_size(socket) : protocol->package_length_size;
-    int64_t body_length;
 
     if (package_length_size == 0) {
         // protocol error
@@ -50,20 +48,22 @@ ssize_t Protocol::default_length_func(const Protocol *protocol, network::Socket 
         pl->header_len = length_offset + package_length_size;
         return 0;
     }
-    body_length = swoole_unpack(protocol->package_length_type, pl->buf + length_offset);
+    int64_t body_length = swoole_unpack(protocol->package_length_type, pl->buf + length_offset);
     // Length error
     // Protocol length is not legitimate, out of bounds or exceed the allocated length
     if (body_length < 0) {
         return SW_ERR;
     }
-    swoole_debug("length=%d", protocol->package_body_offset + body_length);
+    swoole_debug("length=%ld", protocol->package_body_offset + body_length);
+    // header_len is kept as the length-field width on the success path.
+    // Incomplete-header callers use the 0-return branch above when they need the full header span.
     pl->header_len = protocol->package_length_size;
 
     // total package length
     return protocol->package_body_offset + body_length;
 }
 
-int Protocol::recv_split_by_eof(network::Socket *socket, String *buffer) {
+int Protocol::recv_split_by_eof(network::Socket *socket, String *buffer) const {
     RecvData rdata{};
 
     if (buffer->length < package_eof_len) {
@@ -95,11 +95,9 @@ int Protocol::recv_split_by_eof(network::Socket *socket, String *buffer) {
         buffer->clear();
     }
 
-#ifdef SW_USE_OPENSSL
     if (socket->ssl) {
         return SW_CONTINUE;
     }
-#endif
 
     return SW_OK;
 }
@@ -108,7 +106,7 @@ int Protocol::recv_split_by_eof(network::Socket *socket, String *buffer) {
  * @return SW_ERR: close the connection
  * @return SW_OK: continue
  */
-int Protocol::recv_with_length_protocol(network::Socket *socket, String *buffer) {
+int Protocol::recv_with_length_protocol(network::Socket *socket, String *buffer) const {
     RecvData rdata{};
     PacketLength pl{};
     ssize_t package_length;
@@ -172,11 +170,9 @@ _do_recv:
                     buffer->clear();
                 }
             }
-#ifdef SW_USE_OPENSSL
             if (socket->ssl) {
                 goto _do_recv;
             }
-#endif
             return SW_OK;
         } else {
         _do_get_length:
@@ -214,9 +210,7 @@ _do_recv:
             // get length success
             else {
                 if (buffer->size < (size_t) package_length) {
-                    if (!buffer->extend(package_length)) {
-                        return SW_ERR;
-                    }
+                    buffer->extend(package_length);
                 }
                 socket->recv_wait = 1;
                 buffer->offset = package_length;
@@ -236,7 +230,7 @@ _do_recv:
  * @return SW_ERR: close the connection
  * @return SW_OK: continue
  */
-int Protocol::recv_with_eof_protocol(network::Socket *socket, String *buffer) {
+int Protocol::recv_with_eof_protocol(network::Socket *socket, String *buffer) const {
     bool recv_again = false;
     size_t buf_size;
     RecvData rdata{};
@@ -289,11 +283,9 @@ _recv_data:
                 return SW_OK;
             }
             buffer->clear();
-#ifdef SW_USE_OPENSSL
             if (socket->ssl && SSL_pending(socket->ssl) > 0) {
                 goto _recv_data;
             }
-#endif
             return SW_OK;
         }
 
@@ -314,9 +306,7 @@ _recv_data:
                 if (extend_size > package_max_length) {
                     extend_size = package_max_length;
                 }
-                if (!buffer->extend(extend_size)) {
-                    return SW_ERR;
-                }
+                buffer->extend(extend_size);
             }
         }
         // no eof

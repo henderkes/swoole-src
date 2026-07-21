@@ -15,11 +15,14 @@
  */
 
 #include "php_swoole_cxx.h"
+#include "php_swoole_api.h"
+#include "php_swoole_coroutine.h"
 
-#include "swoole_socket.h"
 #include "swoole_util.h"
 
+#ifndef _WIN32
 #include "thirdparty/php/standard/proc_open.h"
+#endif
 
 #ifdef SW_USE_CURL
 #include "swoole_curl_interface.h"
@@ -45,6 +48,10 @@ extern void swoole_oracle_set_blocking(bool blocking);
 #ifdef SW_USE_SQLITE
 extern void swoole_sqlite_set_blocking(bool blocking);
 #endif
+
+#ifdef SW_USE_FIREBIRD
+extern void swoole_firebird_set_blocking(bool blocking);
+#endif
 END_EXTERN_C()
 
 /* openssl */
@@ -64,7 +71,6 @@ END_EXTERN_C()
 using swoole::Coroutine;
 using swoole::PHPCoroutine;
 using swoole::coroutine::PollSocket;
-using swoole::coroutine::Socket;
 using swoole::coroutine::System;
 
 SW_EXTERN_C_BEGIN
@@ -96,7 +102,18 @@ static int socket_flush(php_stream *stream);
 static int socket_close(php_stream *stream, int close_handle);
 static int socket_stat(php_stream *stream, php_stream_statbuf *ssb);
 static int socket_cast(php_stream *stream, int castas, void **ret);
-static bool socket_ssl_set_options(Socket *sock, php_stream_context *context);
+static bool socket_ssl_set_options(SocketImpl *sock, php_stream_context *context);
+
+static php_stream *socket_create(const char *proto,
+                                 size_t protolen,
+                                 const char *resourcename,
+                                 size_t resourcenamelen,
+                                 const char *persistent_id,
+                                 int options,
+                                 int flags,
+                                 struct timeval *timeout,
+                                 php_stream_context *context STREAMS_DC);
+
 // clang-format off
 static zend_class_entry *swoole_runtime_ce;
 
@@ -114,7 +131,7 @@ static php_stream_ops socket_ops {
 
 struct NetStream {
     php_netstream_data_t stream;
-    std::shared_ptr<Socket> socket;
+    std::shared_ptr<SocketImpl> socket;
     bool blocking;
 };
 
@@ -147,7 +164,7 @@ static std::vector<std::string> unsafe_functions {
 static std::unordered_map<std::string, std::string> swoole_runtime_environ;
 #endif
 
-static const zend_function_entry swoole_runtime_methods[] = {
+static constexpr zend_function_entry swoole_runtime_methods[] = {
     PHP_ME(swoole_runtime, enableCoroutine, arginfo_class_Swoole_Runtime_enableCoroutine, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(swoole_runtime, getHookFlags, arginfo_class_Swoole_Runtime_getHookFlags, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
     PHP_ME(swoole_runtime, setHookFlags, arginfo_class_Swoole_Runtime_setHookFlags, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
@@ -158,30 +175,46 @@ static const zend_function_entry swoole_runtime_methods[] = {
 static php_stream_wrapper ori_php_plain_files_wrapper;
 static php_stream_ops ori_php_stream_stdio_ops;
 
+struct PhpFunc;
 static void hook_func(const char *name,
                       size_t l_name,
                       zif_handler handler = nullptr,
                       zend_internal_arg_info *arg_info = nullptr);
 static void unhook_func(const char *name, size_t l_name);
+static void init_php_func_cache(PhpFunc *rf, zend_string *fn_str);
+
+static bool extension_loaded(const char *name) {
+    zend_string *extension_name = zend_string_init(name, strlen(name), false);
+    zend_string *lcname = zend_string_tolower(extension_name);
+    bool rv = zend_hash_exists(&module_registry, lcname);
+    zend_string_release(lcname);
+    zend_string_release(extension_name);
+    return rv;
+}
+
+static bool class_exists(const char *name) {
+    zend_string *class_name = zend_string_init(name, strlen(name), false);
+    zend_string *lcname = zend_string_tolower(class_name);
+    auto *ce = (zend_class_entry *) zend_hash_find_ptr(EG(class_table), lcname);
+    zend_string_release_ex(lcname, 0);
+    zend_string_release_ex(class_name, 0);
+    return !!ce;
+}
 
 static zend_internal_arg_info *get_arginfo(const char *name, size_t l_name) {
-    auto *zf = static_cast<zend_function *>(zend_hash_str_find_ptr(EG(function_table), name, l_name));
+    auto *zf = zend::get_function(name, l_name);
     if (zf == nullptr) {
         return nullptr;
     }
     return zf->internal_function.arg_info;
 }
 
-static zend_internal_arg_info *copy_arginfo(const zend_function *zf, zend_internal_arg_info *_arg_info) {
-    uint32_t num_args = zf->internal_function.num_args + 1;
+static zend_internal_arg_info *copy_arginfo(const zend_internal_function *function, zend_internal_arg_info *_arg_info) {
+    uint32_t num_args = function->num_args + 1 + ((function->fn_flags & ZEND_ACC_VARIADIC) ? 1 : 0);
     zend_internal_arg_info *arg_info = _arg_info - 1;
 
     auto new_arg_info = static_cast<zend_internal_arg_info *>(pemalloc(sizeof(zend_internal_arg_info) * num_args, 1));
     memcpy(new_arg_info, arg_info, sizeof(zend_internal_arg_info) * num_args);
-
-    if (zf->internal_function.fn_flags & ZEND_ACC_VARIADIC) {
-        num_args++;
-    }
 
     for (uint32_t i = 0; i < num_args; i++) {
         if (ZEND_TYPE_HAS_LIST(arg_info[i].type)) {
@@ -190,12 +223,24 @@ static zend_internal_arg_info *copy_arginfo(const zend_function *zf, zend_intern
             memcpy(new_list, old_list, ZEND_TYPE_LIST_SIZE(old_list->num_types));
             ZEND_TYPE_SET_PTR(new_arg_info[i].type, new_list);
 
+#if PHP_VERSION_ID >= 80500
+            // For PHP 8.5+, ZEND_TYPE_LIST_FOREACH gives a const pointer, which we can't modify.
+            // We must use a manual loop over the list we allocated ourselves.
+            for (uint32_t j = 0; j < new_list->num_types; j++) {
+                zend_type *list_type = &new_list->types[j];
+                if (ZEND_TYPE_HAS_NAME(*list_type)) {
+                    zend_string *name = zend_string_dup(ZEND_TYPE_NAME(*list_type), 1);
+                    ZEND_TYPE_SET_PTR(*list_type, name);
+                }
+            }
+#else
             zend_type *list_type;
             ZEND_TYPE_LIST_FOREACH(new_list, list_type) {
                 zend_string *name = zend_string_dup(ZEND_TYPE_NAME(*list_type), true);
                 ZEND_TYPE_SET_PTR(*list_type, name);
             }
             ZEND_TYPE_LIST_FOREACH_END();
+#endif
         } else if (ZEND_TYPE_HAS_NAME(arg_info[i].type)) {
             zend_string *name = zend_string_dup(ZEND_TYPE_NAME(arg_info[i].type), true);
             ZEND_TYPE_SET_PTR(new_arg_info[i].type, name);
@@ -205,19 +250,16 @@ static zend_internal_arg_info *copy_arginfo(const zend_function *zf, zend_intern
     return new_arg_info + 1;
 }
 
-static void free_arg_info(const zend_internal_function *function) {
-    if ((function->fn_flags & (ZEND_ACC_HAS_RETURN_TYPE | ZEND_ACC_HAS_TYPE_HINTS)) && function->arg_info) {
-        uint32_t num_args = function->num_args + 1;
-        zend_internal_arg_info *arg_info = function->arg_info - 1;
-
-        if (function->fn_flags & ZEND_ACC_VARIADIC) {
-            num_args++;
-        }
-        for (uint32_t i = 0; i < num_args; i++) {
-            zend_type_release(arg_info[i].type, true);
-        }
-        free(arg_info);
+static void free_arg_info(const zend_internal_function *function, zend_internal_arg_info *arg_info_copy) {
+    zend_internal_arg_info *arg_info = arg_info_copy - 1;
+    uint32_t num_args = function->num_args + 1;
+    if (function->fn_flags & ZEND_ACC_VARIADIC) {
+        num_args++;
     }
+    for (uint32_t i = 0; i < num_args; i++) {
+        zend_type_release(arg_info[i].type, true);
+    }
+    pefree(arg_info, 1);
 }
 
 #define SW_HOOK_FUNC(f) hook_func(ZEND_STRL(#f), PHP_FN(swoole_##f))
@@ -229,9 +271,9 @@ static void free_arg_info(const zend_internal_function *function) {
 #define SW_HOOK_LIBRARY_FE(name, arg_info)                                                                             \
     ZEND_RAW_FENTRY("swoole_hook_" #name, PHP_FN(swoole_user_func_handler), arg_info, 0)
 
-static SW_THREAD_LOCAL int runtime_hook_flags = 0;
-static SW_THREAD_LOCAL zend_array *tmp_function_table = nullptr;
-static SW_THREAD_LOCAL std::unordered_map<std::string, zend_class_entry *> child_class_entries;
+static int runtime_hook_flags = 0;
+static zend_array *hook_function_table = nullptr;
+static std::unordered_map<std::string, zend_class_entry *> child_class_entries;
 static zend::ConcurrencyHashMap<std::string, zif_handler> ori_func_handlers(nullptr);
 static zend::ConcurrencyHashMap<std::string, zend_internal_arg_info *> ori_func_arg_infos(nullptr);
 
@@ -247,8 +289,10 @@ void php_swoole_runtime_minit(int module_number) {
 
     SW_REGISTER_LONG_CONSTANT("SWOOLE_HOOK_TCP", PHPCoroutine::HOOK_TCP);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_HOOK_UDP", PHPCoroutine::HOOK_UDP);
+#ifndef _WIN32
     SW_REGISTER_LONG_CONSTANT("SWOOLE_HOOK_UNIX", PHPCoroutine::HOOK_UNIX);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_HOOK_UDG", PHPCoroutine::HOOK_UDG);
+#endif
     SW_REGISTER_LONG_CONSTANT("SWOOLE_HOOK_SSL", PHPCoroutine::HOOK_SSL);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_HOOK_TLS", PHPCoroutine::HOOK_TLS);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_HOOK_STREAM_FUNCTION", PHPCoroutine::HOOK_STREAM_FUNCTION);
@@ -260,7 +304,6 @@ void php_swoole_runtime_minit(int module_number) {
     SW_REGISTER_LONG_CONSTANT("SWOOLE_HOOK_PROC", PHPCoroutine::HOOK_PROC);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_HOOK_CURL", PHPCoroutine::HOOK_CURL);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_HOOK_NATIVE_CURL", PHPCoroutine::HOOK_NATIVE_CURL);
-    SW_REGISTER_LONG_CONSTANT("SWOOLE_HOOK_BLOCKING_FUNCTION", PHPCoroutine::HOOK_BLOCKING_FUNCTION);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_HOOK_SOCKETS", PHPCoroutine::HOOK_SOCKETS);
 #ifdef SW_USE_PGSQL
     SW_REGISTER_LONG_CONSTANT("SWOOLE_HOOK_PDO_PGSQL", PHPCoroutine::HOOK_PDO_PGSQL);
@@ -274,27 +317,70 @@ void php_swoole_runtime_minit(int module_number) {
 #ifdef SW_USE_SQLITE
     SW_REGISTER_LONG_CONSTANT("SWOOLE_HOOK_PDO_SQLITE", PHPCoroutine::HOOK_PDO_SQLITE);
 #endif
+#ifdef SW_USE_FIREBIRD
+    SW_REGISTER_LONG_CONSTANT("SWOOLE_HOOK_PDO_FIREBIRD", PHPCoroutine::HOOK_PDO_FIREBIRD);
+#endif
+    SW_REGISTER_LONG_CONSTANT("SWOOLE_HOOK_NET_FUNCTION", PHPCoroutine::HOOK_NET_FUNCTION);
+    SW_REGISTER_LONG_CONSTANT("SWOOLE_HOOK_MONGODB", PHPCoroutine::HOOK_MONGODB);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_HOOK_ALL", PHPCoroutine::HOOK_ALL);
 #ifdef SW_USE_CURL
     swoole_native_curl_minit(module_number);
 #endif
+#ifndef _WIN32
     swoole_proc_open_init(module_number);
+#endif
+
+    php_stream_xport_register("async.tcp", socket_create);
+    php_stream_xport_register("async.udp", socket_create);
+    php_stream_xport_register("async.unix", socket_create);
+    php_stream_xport_register("async.udg", socket_create);
+    php_stream_xport_register("async.ssl", socket_create);
+    php_stream_xport_register("async.tls", socket_create);
+
+    php_register_url_stream_wrapper(SW_ASYNC_FILE_PROTOCOL, &sw_php_plain_files_wrapper);
 }
 
 struct PhpFunc {
     zend_function *function;
-    zif_handler ori_handler;
     zend_internal_arg_info *ori_arg_info;
+    zif_handler ori_handler;
     zend_internal_arg_info *arg_info_copy;
     uint32_t ori_fn_flags;
-    uint32_t ori_num_args;
     zend::Callable *fci_cache;
     zval name;
 };
 
 void php_swoole_runtime_rinit() {
-    tmp_function_table = static_cast<zend_array *>(emalloc(sizeof(zend_array)));
-    zend_hash_init(tmp_function_table, 8, nullptr, nullptr, 0);
+    if (!sw_is_main_thread()) {
+#if PHP_VERSION_ID < 80300
+        // After creating a thread, the main thread will not modify the runtime hook,
+        // so this `hook_function_table` is read-only and safe for multi-threaded reading
+        zend_string *key = NULL;
+        void *ptr;
+        ZEND_HASH_REVERSE_FOREACH_STR_KEY_PTR(hook_function_table, key, ptr) {
+            PhpFunc *rf = (PhpFunc *) ptr;
+            // The PHP 8.3 and later removed `function_copy_ctor`. The `zend_internal_function` pointer in
+            // `EG(function_table)` and `CG(function_table)` are in shared memory across all threads, so updating the
+            // handler and arginfo once in the main thread takes effect for every thread. In PHP 8.2 and earlier, each
+            // thread called `function_copy_ctor` to copy the `zend_internal_function` memory. As a result,
+            // `EG(function_table)` and `CG(function_table)` were thread-local, and must set the `handler` and
+            // `arginfo` again in the thread `RINIT` function.
+            if (rf->function && rf->function->internal_function.handler != rf->ori_handler) {
+                auto zf = zend::get_function(key);
+                auto ifn = &rf->function->internal_function;
+                zf->internal_function.handler = ifn->handler;
+                if (ifn->arg_info != rf->ori_arg_info && ifn->arg_info) {
+                    zf->internal_function.arg_info = copy_arginfo(ifn, ifn->arg_info);
+                }
+            }
+        }
+        ZEND_HASH_FOREACH_END();
+#endif
+        return;
+    }
+
+    hook_function_table = static_cast<zend_array *>(emalloc(sizeof(zend_array)));
+    zend_hash_init(hook_function_table, 8, nullptr, nullptr, 0);
 
 #if defined(HAVE_PUTENV) && defined(SW_THREAD)
     /**
@@ -304,10 +390,6 @@ void php_swoole_runtime_rinit() {
     SW_HOOK_FUNC(putenv);
 #endif
 
-    if (!sw_is_main_thread()) {
-        return;
-    }
-
 #if PHP_VERSION_ID >= 80400
     SW_HOOK_FUNC(exit);
 #endif
@@ -315,43 +397,50 @@ void php_swoole_runtime_rinit() {
     HashTable *xport_hash = php_stream_xport_get_hash();
     ori_factory.tcp = (php_stream_transport_factory) zend_hash_str_find_ptr(xport_hash, ZEND_STRL("tcp"));
     ori_factory.udp = (php_stream_transport_factory) zend_hash_str_find_ptr(xport_hash, ZEND_STRL("udp"));
+#ifndef _WIN32
     ori_factory._unix = (php_stream_transport_factory) zend_hash_str_find_ptr(xport_hash, ZEND_STRL("unix"));
     ori_factory.udg = (php_stream_transport_factory) zend_hash_str_find_ptr(xport_hash, ZEND_STRL("udg"));
+#endif
     ori_factory.ssl = (php_stream_transport_factory) zend_hash_str_find_ptr(xport_hash, ZEND_STRL("ssl"));
     ori_factory.tls = (php_stream_transport_factory) zend_hash_str_find_ptr(xport_hash, ZEND_STRL("tls"));
 
     memcpy(&ori_php_plain_files_wrapper, &php_plain_files_wrapper, sizeof(php_plain_files_wrapper));
+#ifndef _WIN32
     memcpy(&ori_php_stream_stdio_ops, &php_stream_stdio_ops, sizeof(php_stream_stdio_ops));
+#endif
 }
 
 void php_swoole_runtime_rshutdown() {
-    if (sw_is_main_thread()) {
-        PHPCoroutine::disable_hook();
-        ori_func_handlers.clear();
-        ori_func_arg_infos.clear();
+    if (!sw_is_main_thread()) {
+        return;
     }
 
+    PHPCoroutine::disable_hook();
+    ori_func_handlers.clear();
+    ori_func_arg_infos.clear();
+
     void *ptr;
-    ZEND_HASH_FOREACH_PTR(tmp_function_table, ptr) {
+    ZEND_HASH_FOREACH_PTR(hook_function_table, ptr) {
         auto *rf = static_cast<PhpFunc *>(ptr);
-        /**
-         * php library function
-         */
         if (rf->fci_cache) {
-            zval_dtor(&rf->name);
             sw_callable_free(rf->fci_cache);
         }
-        if (sw_is_main_thread()) {
-            rf->function->internal_function.handler = rf->ori_handler;
-            rf->function->internal_function.arg_info = rf->ori_arg_info;
+        if (Z_TYPE(rf->name) == IS_STRING) {
+            zval_dtor(&rf->name);
         }
+        if (rf->arg_info_copy) {
+            free_arg_info(&rf->function->internal_function, rf->arg_info_copy);
+            rf->arg_info_copy = nullptr;
+        }
+        rf->function->internal_function.handler = rf->ori_handler;
+        rf->function->internal_function.arg_info = rf->ori_arg_info;
         efree(rf);
     }
     ZEND_HASH_FOREACH_END();
 
-    zend_hash_destroy(tmp_function_table);
-    efree(tmp_function_table);
-    tmp_function_table = nullptr;
+    zend_hash_destroy(hook_function_table);
+    efree(hook_function_table);
+    hook_function_table = nullptr;
 
     clear_class_entries();
 }
@@ -375,7 +464,7 @@ static inline char *parse_ip_address_ex(const char *str, size_t str_len, int *po
             }
             return nullptr;
         }
-        *portno = atoi(p + 2);
+        *portno = sw_atoi(p + 2);
         return estrndup(str + 1, p - str - 1);
     }
     if (str_len) {
@@ -384,7 +473,7 @@ static inline char *parse_ip_address_ex(const char *str, size_t str_len, int *po
         colon = nullptr;
     }
     if (colon) {
-        *portno = atoi(colon + 1);
+        *portno = sw_atoi(colon + 1);
         host = estrndup(str, colon - str);
     } else {
         if (get_err) {
@@ -398,13 +487,17 @@ static inline char *parse_ip_address_ex(const char *str, size_t str_len, int *po
 
 static php_stream_size_t socket_write(php_stream *stream, const char *buf, size_t count) {
     ssize_t didwrite = -1;
-    std::shared_ptr<Socket> sock;
+    std::shared_ptr<SocketImpl> sock;
 
     auto *abstract = static_cast<NetStream *>(stream->abstract);
     if (UNEXPECTED(!abstract || !abstract->socket)) {
         goto _exit;
     }
     sock = abstract->socket;
+
+    if (sw_unlikely(EG(active) == 0)) {
+        return sock->get_socket()->send_sync(buf, count, 0);
+    }
 
     if (abstract->blocking) {
         didwrite = sock->send_all(buf, count);
@@ -443,7 +536,7 @@ _exit:
 }
 
 static php_stream_size_t socket_read(php_stream *stream, char *buf, size_t count) {
-    std::shared_ptr<Socket> sock;
+    std::shared_ptr<SocketImpl> sock;
     ssize_t nr_bytes = -1;
 
     auto *abstract = static_cast<NetStream *>(stream->abstract);
@@ -451,6 +544,10 @@ static php_stream_size_t socket_read(php_stream *stream, char *buf, size_t count
         goto _exit;
     }
     sock = abstract->socket;
+
+    if (sw_unlikely(EG(active) == 0)) {
+        return sock->get_socket()->recv_sync(buf, count, 0);
+    }
 
     if (abstract->blocking) {
         nr_bytes = sock->recv(buf, count);
@@ -520,7 +617,7 @@ static int socket_cast(php_stream *stream, int castas, void **ret) {
     if (UNEXPECTED(!abstract || !abstract->socket)) {
         return FAILURE;
     }
-    const std::shared_ptr<Socket> sock = abstract->socket;
+    const std::shared_ptr<SocketImpl> sock = abstract->socket;
     switch (castas) {
     case PHP_STREAM_AS_STDIO:
         if (ret) {
@@ -540,7 +637,6 @@ static int socket_cast(php_stream *stream, int castas, void **ret) {
         return FAILURE;
     }
 }
-
 static int socket_stat(php_stream *stream, php_stream_statbuf *ssb) {
     const auto *abstract = static_cast<NetStream *>(stream->abstract);
     if (UNEXPECTED(!abstract)) {
@@ -552,7 +648,7 @@ static int socket_stat(php_stream *stream, php_stream_statbuf *ssb) {
     return zend_fstat(abstract->socket->get_fd(), &ssb->sb);
 }
 
-static inline int socket_connect(php_stream *stream, Socket *sock, php_stream_xport_param *xparam) {
+static inline int socket_connect(php_stream *stream, SocketImpl *sock, php_stream_xport_param *xparam) {
     char *host = nullptr, *bindto = nullptr;
     int portno = 0, bindport = 0;
     int ret = 0;
@@ -621,7 +717,7 @@ static inline int socket_connect(php_stream *stream, Socket *sock, php_stream_xp
     return ret;
 }
 
-static inline int socket_bind(php_stream *stream, Socket *sock, php_stream_xport_param *xparam STREAMS_DC) {
+static inline int socket_bind(php_stream *stream, SocketImpl *sock, php_stream_xport_param *xparam STREAMS_DC) {
     char *host = nullptr;
     int portno = 0;
     char *ip_address = nullptr;
@@ -644,7 +740,7 @@ static inline int socket_bind(php_stream *stream, Socket *sock, php_stream_xport
     return ret;
 }
 
-static inline int socket_accept(php_stream *stream, Socket *sock, php_stream_xport_param *xparam STREAMS_DC) {
+static inline int socket_accept(php_stream *stream, SocketImpl *sock, php_stream_xport_param *xparam STREAMS_DC) {
     int tcp_nodelay = 0;
     zval *tmpzval = nullptr;
 
@@ -665,23 +761,19 @@ static inline int socket_accept(php_stream *stream, Socket *sock, php_stream_xpo
     int *error_code = &xparam->outputs.error_code;
 
     int error = 0;
-    php_sockaddr_storage sa;
-    socklen_t sl = sizeof(sa);
 
     if (timeout) {
         sock->set_timeout(timeout, SW_TIMEOUT_READ);
     }
 
-    std::shared_ptr<Socket> clisock(sock->accept());
+    std::shared_ptr<SocketImpl> clisock(sock->accept());
 
-#ifdef SW_USE_OPENSSL
     if (clisock != nullptr && clisock->ssl_is_enable()) {
         if (!clisock->ssl_handshake()) {
             sock->errCode = clisock->errCode;
             clisock.reset();
         }
     }
-#endif
 
     if (clisock == nullptr) {
         error = sock->errCode;
@@ -693,7 +785,9 @@ static inline int socket_accept(php_stream *stream, Socket *sock, php_stream_xpo
         }
         return FAILURE;
     } else {
-        php_network_populate_name_from_sockaddr((sockaddr *) &sa, sl, textaddr, addr, addrlen);
+        if (textaddr || addr) {
+            php_network_get_peer_name(clisock->get_fd(), textaddr, addr, addrlen);
+        }
 #ifdef TCP_NODELAY
         if (tcp_nodelay) {
             clisock->get_socket()->set_tcp_nodelay(tcp_nodelay);
@@ -701,21 +795,25 @@ static inline int socket_accept(php_stream *stream, Socket *sock, php_stream_xpo
 #endif
         auto abstract = new NetStream();
         abstract->socket = clisock;
+        abstract->stream.socket = (int) clisock->get_fd();
         abstract->blocking = true;
 
         xparam->outputs.client = php_stream_alloc_rel(stream->ops, abstract, nullptr, "r+");
-        if (xparam->outputs.client) {
-            xparam->outputs.client->ctx = stream->ctx;
-            if (stream->ctx) {
-                GC_ADDREF(stream->ctx);
-            }
+        if (xparam->outputs.client == nullptr) {
+            delete abstract;
+            return FAILURE;
+        }
+
+        xparam->outputs.client->ctx = stream->ctx;
+        if (stream->ctx) {
+            GC_ADDREF(stream->ctx);
         }
         return SUCCESS;
     }
 }
 
 static inline int socket_recvfrom(
-    Socket *sock, char *buf, size_t buflen, zend_string **textaddr, struct sockaddr **addr, socklen_t *addrlen) {
+    SocketImpl *sock, char *buf, size_t buflen, zend_string **textaddr, struct sockaddr **addr, socklen_t *addrlen) {
     int ret;
     int want_addr = textaddr || addr;
 
@@ -742,7 +840,7 @@ static inline int socket_recvfrom(
 }
 
 static inline int socket_sendto(
-    Socket *sock, const char *buf, size_t buflen, struct sockaddr *addr, socklen_t addrlen) {
+    SocketImpl *sock, const char *buf, size_t buflen, struct sockaddr *addr, socklen_t addrlen) {
     if (addr) {
         return sendto(sock->get_fd(), buf, buflen, 0, addr, addrlen);
     } else {
@@ -750,23 +848,7 @@ static inline int socket_sendto(
     }
 }
 
-#ifdef SW_USE_OPENSSL
-
-#define GET_VER_OPT(name)                                                                                              \
-    (PHP_STREAM_CONTEXT(stream) &&                                                                                     \
-     (val = php_stream_context_get_option(PHP_STREAM_CONTEXT(stream), "ssl", name)) != nullptr)
-#define GET_VER_OPT_STRING(name, str)                                                                                  \
-    if (GET_VER_OPT(name)) {                                                                                           \
-        convert_to_string_ex(val);                                                                                     \
-        str = Z_STRVAL_P(val);                                                                                         \
-    }
-#define GET_VER_OPT_LONG(name, num)                                                                                    \
-    if (GET_VER_OPT(name)) {                                                                                           \
-        convert_to_long_ex(val);                                                                                       \
-        num = Z_LVAL_P(val);                                                                                           \
-    }
-
-static int socket_setup_crypto(php_stream *stream, Socket *sock, php_stream_xport_crypto_param *cparam STREAMS_DC) {
+static int socket_setup_crypto(php_stream *stream, SocketImpl *sock, php_stream_xport_crypto_param *cparam STREAMS_DC) {
     return 0;
 }
 
@@ -805,7 +887,7 @@ static int socket_xport_crypto_enable(php_stream *stream, int activate) {
     return ret;
 }
 
-static bool php_openssl_capture_peer_certs(php_stream *stream, Socket *sslsock) {
+static bool php_openssl_capture_peer_certs(php_stream *stream, SocketImpl *sslsock) {
     zval *val;
 
     std::string peer_cert = sslsock->ssl_get_peer_cert();
@@ -846,7 +928,9 @@ static bool php_openssl_capture_peer_certs(php_stream *stream, Socket *sslsock) 
     return true;
 }
 
-static int socket_enable_crypto(php_stream *stream, Socket *sock, php_stream_xport_crypto_param *cparam STREAMS_DC) {
+static int socket_enable_crypto(php_stream *stream,
+                                SocketImpl *sock,
+                                php_stream_xport_crypto_param *cparam STREAMS_DC) {
     php_stream_context *context = PHP_STREAM_CONTEXT(stream);
     if (cparam->inputs.activate && !sock->ssl_is_available()) {
         sock->enable_ssl_encrypt();
@@ -856,8 +940,8 @@ static int socket_enable_crypto(php_stream *stream, Socket *sock, php_stream_xpo
         if (!sock->ssl_handshake()) {
             return -1;
         }
-    } else if (!cparam->inputs.activate && sock->ssl_is_available()) {
-        sock->ssl_shutdown();
+    } else if (!cparam->inputs.activate && sock->ssl_is_available() && sock->get_ssl()) {
+        sock->ssl_close();
         return -1;
     }
 
@@ -870,9 +954,8 @@ static int socket_enable_crypto(php_stream *stream, Socket *sock, php_stream_xpo
 
     return 1;
 }
-#endif
 
-static inline int socket_xport_api(php_stream *stream, Socket *sock, php_stream_xport_param *xparam STREAMS_DC) {
+static inline int socket_xport_api(php_stream *stream, SocketImpl *sock, php_stream_xport_param *xparam STREAMS_DC) {
     static const int shutdown_how[] = {SHUT_RD, SHUT_WR, SHUT_RDWR};
 
     switch (xparam->op) {
@@ -883,12 +966,10 @@ static inline int socket_xport_api(php_stream *stream, Socket *sock, php_stream_
     case STREAM_XPORT_OP_CONNECT:
     case STREAM_XPORT_OP_CONNECT_ASYNC:
         xparam->outputs.returncode = socket_connect(stream, sock, xparam);
-#ifdef SW_USE_OPENSSL
         if (sock->ssl_is_enable() &&
             (socket_xport_crypto_setup(stream) < 0 || socket_xport_crypto_enable(stream, 1) < 0)) {
             xparam->outputs.returncode = -1;
         }
-#endif
         break;
     case STREAM_XPORT_OP_BIND: {
         if (sock->get_sock_domain() != AF_UNIX) {
@@ -992,7 +1073,7 @@ static int socket_set_option(php_stream *stream, int option, int value, void *pt
     if (UNEXPECTED(!abstract || !abstract->socket)) {
         return PHP_STREAM_OPTION_RETURN_ERR;
     }
-    std::shared_ptr<Socket> sock_wrapped = abstract->socket;
+    std::shared_ptr<SocketImpl> sock_wrapped = abstract->socket;
     auto sock = sock_wrapped.get();
     switch (option) {
     case PHP_STREAM_OPTION_BLOCKING:
@@ -1005,7 +1086,6 @@ static int socket_set_option(php_stream *stream, int option, int value, void *pt
         return socket_xport_api(stream, sock, (php_stream_xport_param *) ptrparam STREAMS_CC);
     }
     case PHP_STREAM_OPTION_META_DATA_API: {
-#ifdef SW_USE_OPENSSL
         SSL *ssl = sock->get_socket() ? sock->get_socket()->ssl : nullptr;
         if (ssl) {
             zval tmp;
@@ -1048,7 +1128,6 @@ static int socket_set_option(php_stream *stream, int option, int value, void *pt
             add_assoc_string(&tmp, "cipher_version", SSL_CIPHER_get_version(cipher));
             add_assoc_zval((zval *) ptrparam, "crypto", &tmp);
         }
-#endif
         add_assoc_bool((zval *) ptrparam, "timed_out", sock->errCode == ETIMEDOUT);
         add_assoc_bool((zval *) ptrparam, "eof", stream->eof);
         add_assoc_bool((zval *) ptrparam, "blocked", true);
@@ -1058,7 +1137,6 @@ static int socket_set_option(php_stream *stream, int option, int value, void *pt
         abstract->socket->set_timeout(static_cast<timeval *>(ptrparam), SW_TIMEOUT_READ);
         break;
     }
-#ifdef SW_USE_OPENSSL
     case PHP_STREAM_OPTION_CRYPTO_API: {
         auto *cparam = static_cast<php_stream_xport_crypto_param *>(ptrparam);
         switch (cparam->op) {
@@ -1075,7 +1153,6 @@ static int socket_set_option(php_stream *stream, int option, int value, void *pt
         }
         break;
     }
-#endif
     case PHP_STREAM_OPTION_CHECK_LIVENESS: {
         return sock->check_liveness() ? PHP_STREAM_OPTION_RETURN_OK : PHP_STREAM_OPTION_RETURN_ERR;
     }
@@ -1093,9 +1170,8 @@ static int socket_set_option(php_stream *stream, int option, int value, void *pt
     return PHP_STREAM_OPTION_RETURN_OK;
 }
 
-static bool socket_ssl_set_options(Socket *sock, php_stream_context *context) {
+static bool socket_ssl_set_options(SocketImpl *sock, php_stream_context *context) {
     if (context && ZVAL_IS_ARRAY(&context->options)) {
-#ifdef SW_USE_OPENSSL
         zval *ztmp;
 
         if (sock->ssl_is_enable() && php_swoole_array_get_value(Z_ARRVAL_P(&context->options), "ssl", ztmp) &&
@@ -1126,7 +1202,6 @@ static bool socket_ssl_set_options(Socket *sock, php_stream_context *context) {
             zval_dtor(&zalias);
             return ret;
         }
-#endif
     }
 
     return true;
@@ -1148,10 +1223,12 @@ static php_stream *socket_create_original(const char *proto,
         factory = ori_factory.ssl;
     } else if (SW_STREQ(proto, protolen, "tls")) {
         factory = ori_factory.tls;
+#ifndef _WIN32
     } else if (SW_STREQ(proto, protolen, "unix")) {
         factory = ori_factory._unix;
     } else if (SW_STREQ(proto, protolen, "udp")) {
         factory = ori_factory.udp;
+#endif
     } else if (SW_STREQ(proto, protolen, "udg")) {
         factory = ori_factory.udg;
     }
@@ -1175,7 +1252,7 @@ static php_stream *socket_create(const char *proto,
                                  struct timeval *timeout,
                                  php_stream_context *context STREAMS_DC) {
     php_stream *stream = nullptr;
-    Socket *sock = nullptr;
+    SocketImpl *sock = nullptr;
 
     auto co = Coroutine::get_current();
     if (sw_unlikely(co == nullptr)) {
@@ -1183,23 +1260,24 @@ static php_stream *socket_create(const char *proto,
             proto, protolen, resourcename, resourcenamelen, persistent_id, options, flags, timeout, context STREAMS_CC);
     }
 
+    if (SW_STR_STARTS_WITH(proto, protolen, "async.")) {
+        proto += sizeof("async.") - 1;
+        protolen -= sizeof("async.") - 1;
+    }
+
     if (SW_STREQ(proto, protolen, "tcp")) {
-        sock = new Socket(resourcename[0] == '[' ? SW_SOCK_TCP6 : SW_SOCK_TCP);
+        sock = new SocketImpl(resourcename[0] == '[' ? SW_SOCK_TCP6 : SW_SOCK_TCP);
     } else if (SW_STREQ(proto, protolen, "ssl") || SW_STREQ(proto, protolen, "tls")) {
-#ifdef SW_USE_OPENSSL
-        sock = new Socket(resourcename[0] == '[' ? SW_SOCK_TCP6 : SW_SOCK_TCP);
+        sock = new SocketImpl(resourcename[0] == '[' ? SW_SOCK_TCP6 : SW_SOCK_TCP);
         sock->enable_ssl_encrypt();
-#else
-        php_swoole_error(E_WARNING,
-                         "you must configure with `--enable-openssl` to support ssl connection when compiling Swoole");
-        return nullptr;
-#endif
+#ifndef _WIN32
     } else if (SW_STREQ(proto, protolen, "unix")) {
-        sock = new Socket(SW_SOCK_UNIX_STREAM);
+        sock = new SocketImpl(SW_SOCK_UNIX_STREAM);
     } else if (SW_STREQ(proto, protolen, "udp")) {
-        sock = new Socket(SW_SOCK_UDP);
+        sock = new SocketImpl(SW_SOCK_UDP);
+#endif
     } else if (SW_STREQ(proto, protolen, "udg")) {
-        sock = new Socket(SW_SOCK_UNIX_DGRAM);
+        sock = new SocketImpl(SW_SOCK_UNIX_DGRAM);
     } else {
         php_swoole_fatal_error(E_WARNING, "unknown protocol '%s'", proto);
         return nullptr;
@@ -1219,13 +1297,13 @@ static php_stream *socket_create(const char *proto,
 
     auto abstract = new NetStream();
     abstract->socket.reset(sock);
-    abstract->stream.socket = sock->get_fd();
+    abstract->stream.socket = (int)sock->get_fd();
     abstract->blocking = true;
 
     stream = php_stream_alloc_rel(&socket_ops, abstract, persistent_id, "r+");
     if (stream == nullptr) {
         delete abstract;
-        goto _failed;
+        return nullptr;
     }
 
     if (!socket_ssl_set_options(sock, context)) {
@@ -1240,13 +1318,13 @@ static ZEND_FUNCTION(swoole_display_disabled_function) {
 }
 
 static bool disable_func(const char *name, size_t l_name) {
-    auto *rf = static_cast<PhpFunc *>(zend_hash_str_find_ptr(tmp_function_table, name, l_name));
+    auto *rf = static_cast<PhpFunc *>(zend_hash_str_find_ptr(hook_function_table, name, l_name));
     if (rf) {
         rf->function->internal_function.handler = ZEND_FN(swoole_display_disabled_function);
         return true;
     }
 
-    auto *zf = static_cast<zend_function *>(zend_hash_str_find_ptr(EG(function_table), name, l_name));
+    auto *zf = zend::get_function(name, l_name);
     if (zf == nullptr) {
         return false;
     }
@@ -1257,27 +1335,22 @@ static bool disable_func(const char *name, size_t l_name) {
     rf->ori_handler = zf->internal_function.handler;
     rf->ori_arg_info = zf->internal_function.arg_info;
     rf->ori_fn_flags = zf->internal_function.fn_flags;
-    rf->ori_num_args = zf->internal_function.num_args;
 
     zf->internal_function.handler = ZEND_FN(swoole_display_disabled_function);
-    zf->internal_function.arg_info = nullptr;
-    zf->internal_function.fn_flags &= ~(ZEND_ACC_VARIADIC | ZEND_ACC_HAS_TYPE_HINTS | ZEND_ACC_HAS_RETURN_TYPE);
-    zf->internal_function.num_args = 0;
+    zf->internal_function.fn_flags = ZEND_ACC_FAKE_CLOSURE;
 
-    zend_hash_add_ptr(tmp_function_table, zf->common.function_name, rf);
+    zend_hash_add_ptr(hook_function_table, zf->common.function_name, rf);
     return true;
 }
 
 static bool enable_func(const char *name, size_t l_name) {
-    auto *rf = static_cast<PhpFunc *>(zend_hash_str_find_ptr(tmp_function_table, name, l_name));
+    auto *rf = static_cast<PhpFunc *>(zend_hash_str_find_ptr(hook_function_table, name, l_name));
     if (!rf) {
         return false;
     }
 
     rf->function->internal_function.handler = rf->ori_handler;
-    rf->function->internal_function.arg_info = rf->ori_arg_info;
     rf->function->internal_function.fn_flags = rf->ori_fn_flags;
-    rf->function->internal_function.num_args = rf->ori_num_args;
 
     return true;
 }
@@ -1309,37 +1382,6 @@ static void hook_stream_throw_exception(const char *type) {
         swoole_exception_ce, SW_ERROR_PHP_FATAL_ERROR, "failed to register `%s` stream transport factory", type);
 }
 
-static void hook_remove_stream_flags(uint32_t *flags_ptr) {
-    uint32_t flags = *flags_ptr;
-    // stream factory
-    if (flags & PHPCoroutine::HOOK_TCP) {
-        flags ^= PHPCoroutine::HOOK_TCP;
-    }
-    if (flags & PHPCoroutine::HOOK_UDP) {
-        flags ^= PHPCoroutine::HOOK_UDP;
-    }
-    if (flags & PHPCoroutine::HOOK_UNIX) {
-        flags ^= PHPCoroutine::HOOK_UNIX;
-    }
-    if (flags & PHPCoroutine::HOOK_UDG) {
-        flags ^= PHPCoroutine::HOOK_UDG;
-    }
-    if (flags & PHPCoroutine::HOOK_SSL) {
-        flags ^= PHPCoroutine::HOOK_SSL;
-    }
-    if (flags & PHPCoroutine::HOOK_TLS) {
-        flags ^= PHPCoroutine::HOOK_TLS;
-    }
-    // stream ops
-    if (flags & PHPCoroutine::HOOK_FILE) {
-        flags ^= PHPCoroutine::HOOK_FILE;
-    }
-    if (flags & PHPCoroutine::HOOK_STDIO) {
-        flags ^= PHPCoroutine::HOOK_STDIO;
-    }
-    *flags_ptr = flags;
-}
-
 static void hook_stream_factory(uint32_t *flags_ptr) {
     uint32_t flags = *flags_ptr;
 
@@ -1367,6 +1409,7 @@ static void hook_stream_factory(uint32_t *flags_ptr) {
             php_stream_xport_register("udp", ori_factory.udp);
         }
     }
+#ifndef _WIN32
     if (flags & PHPCoroutine::HOOK_UNIX) {
         if (!(runtime_hook_flags & PHPCoroutine::HOOK_UNIX)) {
             if (php_stream_xport_register("unix", socket_create) != SUCCESS) {
@@ -1391,6 +1434,7 @@ static void hook_stream_factory(uint32_t *flags_ptr) {
             php_stream_xport_register("udg", ori_factory.udg);
         }
     }
+#endif
     if (flags & PHPCoroutine::HOOK_SSL) {
         if (!(runtime_hook_flags & PHPCoroutine::HOOK_SSL)) {
             if (php_stream_xport_register("ssl", socket_create) != SUCCESS) {
@@ -1438,6 +1482,7 @@ static void hook_stream_ops(uint32_t flags) {
         }
     }
     // stdio
+#ifndef _WIN32
     if (flags & PHPCoroutine::HOOK_STDIO) {
         if (!(runtime_hook_flags & PHPCoroutine::HOOK_STDIO)) {
             memcpy(&php_stream_stdio_ops, &sw_php_stream_stdio_ops, sizeof(php_stream_stdio_ops));
@@ -1447,6 +1492,7 @@ static void hook_stream_ops(uint32_t flags) {
             memcpy(&php_stream_stdio_ops, &ori_php_stream_stdio_ops, sizeof(php_stream_stdio_ops));
         }
     }
+#endif
 }
 
 static void hook_pdo_driver(uint32_t flags) {
@@ -1494,6 +1540,17 @@ static void hook_pdo_driver(uint32_t flags) {
         }
     }
 #endif
+#ifdef SW_USE_FIREBIRD
+    if (flags & PHPCoroutine::HOOK_PDO_FIREBIRD) {
+        if (!(runtime_hook_flags & PHPCoroutine::HOOK_PDO_FIREBIRD)) {
+            swoole_firebird_set_blocking(false);
+        }
+    } else {
+        if (runtime_hook_flags & PHPCoroutine::HOOK_PDO_FIREBIRD) {
+            swoole_firebird_set_blocking(true);
+        }
+    }
+#endif
 }
 
 static void hook_all_func(uint32_t flags) {
@@ -1526,6 +1583,7 @@ static void hook_all_func(uint32_t flags) {
         }
     }
     // proc_open
+#ifndef _WIN32
     if (flags & PHPCoroutine::HOOK_PROC) {
         if (!(runtime_hook_flags & PHPCoroutine::HOOK_PROC)) {
             SW_HOOK_FUNC(proc_open);
@@ -1541,20 +1599,7 @@ static void hook_all_func(uint32_t flags) {
             SW_UNHOOK_FUNC(proc_terminate);
         }
     }
-    // blocking function
-    if (flags & PHPCoroutine::HOOK_BLOCKING_FUNCTION) {
-        if (!(runtime_hook_flags & PHPCoroutine::HOOK_BLOCKING_FUNCTION)) {
-            hook_func(ZEND_STRL("gethostbyname"), PHP_FN(swoole_coroutine_gethostbyname));
-            SW_HOOK_WITH_PHP_FUNC(exec);
-            SW_HOOK_WITH_PHP_FUNC(shell_exec);
-        }
-    } else {
-        if (runtime_hook_flags & PHPCoroutine::HOOK_BLOCKING_FUNCTION) {
-            SW_UNHOOK_FUNC(gethostbyname);
-            SW_UNHOOK_FUNC(exec);
-            SW_UNHOOK_FUNC(shell_exec);
-        }
-    }
+#endif // _WIN32
     // ext-sockets
     if (flags & PHPCoroutine::HOOK_SOCKETS) {
         if (!(runtime_hook_flags & PHPCoroutine::HOOK_SOCKETS)) {
@@ -1588,7 +1633,7 @@ static void hook_all_func(uint32_t flags) {
             inherit_class(ZEND_STRL("Swoole\\Coroutine\\Socket"), ZEND_STRL("Socket"));
         }
     } else {
-        if (runtime_hook_flags & PHPCoroutine::HOOK_BLOCKING_FUNCTION) {
+        if (runtime_hook_flags & PHPCoroutine::HOOK_SOCKETS) {
             SW_UNHOOK_FUNC(socket_create);
             SW_UNHOOK_FUNC(socket_create_listen);
             SW_UNHOOK_FUNC(socket_create_pair);
@@ -1714,32 +1759,73 @@ static void hook_all_func(uint32_t flags) {
             detach_parent_class("Swoole\\Curl\\Handler");
         }
     }
+    // network functions
+    if (flags & PHPCoroutine::HOOK_NET_FUNCTION) {
+        if (!(runtime_hook_flags & PHPCoroutine::HOOK_NET_FUNCTION)) {
+            hook_func(ZEND_STRL("gethostbyname"), PHP_FN(swoole_coroutine_gethostbyname));
+            SW_HOOK_WITH_PHP_FUNC(gethostbynamel);
+            SW_HOOK_WITH_PHP_FUNC(mail);
+            SW_HOOK_WITH_PHP_FUNC(dns_check_record);
+            SW_HOOK_WITH_PHP_FUNC(checkdnsrr);
+            SW_HOOK_WITH_PHP_FUNC(dns_get_mx);
+            SW_HOOK_WITH_PHP_FUNC(getmxrr);
+            SW_HOOK_WITH_PHP_FUNC(dns_get_record);
+            SW_HOOK_WITH_PHP_FUNC(gethostbyaddr);
+        }
+    } else {
+        if (runtime_hook_flags & PHPCoroutine::HOOK_NET_FUNCTION) {
+            SW_UNHOOK_FUNC(gethostbyname);
+            SW_UNHOOK_FUNC(gethostbynamel);
+            SW_UNHOOK_FUNC(mail);
+            SW_UNHOOK_FUNC(dns_check_record);
+            SW_UNHOOK_FUNC(checkdnsrr);
+            SW_UNHOOK_FUNC(dns_get_mx);
+            SW_UNHOOK_FUNC(getmxrr);
+            SW_UNHOOK_FUNC(dns_get_record);
+            SW_UNHOOK_FUNC(gethostbyaddr);
+        }
+    }
+}
+
+static void hook_mongodb(uint32_t flags) {
+    if (flags & PHPCoroutine::HOOK_MONGODB) {
+        auto alias_name = R"(MongoDB\Client)";
+        if (!(runtime_hook_flags & PHPCoroutine::HOOK_MONGODB) && !class_exists(alias_name)) {
+            zend::String class_name(R"(Swoole\MongoDB\Client)");
+            auto ce = zend_lookup_class_ex(class_name.get(), NULL, ZEND_FETCH_CLASS_NO_AUTOLOAD);
+            if (ce) {
+                if (zend_register_class_alias(alias_name, ce) != SUCCESS) {
+                    zend_error(E_WARNING, "Cannot declare class %s, because the name is already in use", alias_name);
+                }
+            }
+        }
+    }
 }
 
 bool PHPCoroutine::enable_hook(uint32_t flags) {
-    /**
-     * Stream-related settings are global variables, not thread-local resources.
-     * The child threads must not modify stream settings;
-     * the main thread can only make changes when there are no active worker threads.
-     */
-    if (sw_is_main_thread()) {
-        if (sw_active_thread_count() > 1) {
-            swoole_warning(
-                "The stream runtime hook must be enabled or disabled only when there are no active threads.");
-            hook_remove_stream_flags(&flags);
-        }
-    } else {
-        hook_remove_stream_flags(&flags);
+    if (!sw_is_main_thread() || sw_active_thread_count() > 1) {
+        swoole_warning("The runtime hook can only set on the main thread and no child threads have been created");
+        return false;
     }
 
     if (swoole_isset_hook((swGlobalHookType) PHP_SWOOLE_HOOK_BEFORE_ENABLE_HOOK)) {
         swoole_call_hook((swGlobalHookType) PHP_SWOOLE_HOOK_BEFORE_ENABLE_HOOK, &flags);
     }
 
+    if (!extension_loaded("sockets")) {
+        sw_unset_bit(flags, HOOK_SOCKETS);
+    }
+
+    if (!SWOOLE_G(enable_library)) {
+        sw_unset_bit(flags, HOOK_NET_FUNCTION);
+        sw_unset_bit(flags, HOOK_MONGODB);
+    }
+
     hook_stream_factory(&flags);
     hook_stream_ops(flags);
     hook_pdo_driver(flags);
     hook_all_func(flags);
+    hook_mongodb(flags);
 
     if (swoole_isset_hook((swGlobalHookType) PHP_SWOOLE_HOOK_AFTER_ENABLE_HOOK)) {
         swoole_call_hook((swGlobalHookType) PHP_SWOOLE_HOOK_AFTER_ENABLE_HOOK, &flags);
@@ -1791,12 +1877,14 @@ static PHP_METHOD(swoole_runtime, setHookFlags) {
 
 static PHP_FUNCTION(swoole_sleep) {
     zend_long num;
-    if (zend_parse_parameters(ZEND_NUM_ARGS(), "l", &num) == FAILURE) {
-        RETURN_FALSE;
-    }
+
+    ZEND_PARSE_PARAMETERS_START(1, 1)
+    Z_PARAM_LONG(num)
+    ZEND_PARSE_PARAMETERS_END();
+
     if (num < 0) {
-        php_error_docref(nullptr, E_WARNING, "Number of seconds must be greater than or equal to 0");
-        RETURN_FALSE;
+        zend_argument_value_error(1, "must be greater than or equal to 0");
+        RETURN_THROWS();
     }
 
     if (Coroutine::get_current()) {
@@ -1808,35 +1896,45 @@ static PHP_FUNCTION(swoole_sleep) {
 
 static PHP_FUNCTION(swoole_usleep) {
     zend_long num;
-    if (zend_parse_parameters(ZEND_NUM_ARGS(), "l", &num) == FAILURE) {
-        RETURN_FALSE;
-    }
+
+    ZEND_PARSE_PARAMETERS_START(1, 1)
+    Z_PARAM_LONG(num)
+    ZEND_PARSE_PARAMETERS_END_EX(RETURN_FALSE);
+
     if (num < 0) {
-        php_error_docref(nullptr, E_WARNING, "Number of seconds must be greater than or equal to 0");
-        RETURN_FALSE;
+        zend_argument_value_error(1, "must be greater than or equal to 0");
+        RETURN_THROWS();
     }
+
     double sec = (double) num / 1000000;
     if (Coroutine::get_current()) {
         System::sleep(sec);
     } else {
-        usleep((unsigned int) num);
+        sw_usleep((unsigned int) num);
     }
 }
 
 static PHP_FUNCTION(swoole_time_nanosleep) {
     zend_long tv_sec, tv_nsec;
-    if (zend_parse_parameters(ZEND_NUM_ARGS(), "ll", &tv_sec, &tv_nsec) == FAILURE) {
-        RETURN_FALSE;
-    }
+
+    ZEND_PARSE_PARAMETERS_START(2, 2)
+    Z_PARAM_LONG(tv_sec)
+    Z_PARAM_LONG(tv_nsec)
+    ZEND_PARSE_PARAMETERS_END_EX(RETURN_FALSE);
 
     if (tv_sec < 0) {
-        php_error_docref(nullptr, E_WARNING, "The seconds value must be greater than 0");
-        RETURN_FALSE;
+        zend_argument_value_error(1, "must be greater than or equal to 0");
+        RETURN_THROWS();
     }
     if (tv_nsec < 0) {
-        php_error_docref(nullptr, E_WARNING, "The nanoseconds value must be greater than 0");
-        RETURN_FALSE;
+        zend_argument_value_error(2, "must be greater than or equal to 0");
+        RETURN_THROWS();
     }
+    if (tv_nsec > 999999999) {
+        zend_value_error("Nanoseconds was not in the range 0 to 999 999 999 or seconds was negative");
+        RETURN_THROWS();
+    }
+
     double _time = (double) tv_sec + (double) tv_nsec / 1000000000.00;
     if (Coroutine::get_current()) {
         System::sleep(_time);
@@ -1845,6 +1943,11 @@ static PHP_FUNCTION(swoole_time_nanosleep) {
         php_req.tv_sec = (time_t) tv_sec;
         php_req.tv_nsec = (long) tv_nsec;
 
+#ifdef _WIN32
+        // Windows: use Sleep for millisecond resolution
+        Sleep((DWORD)(tv_sec * 1000 + tv_nsec / 1000000));
+        RETURN_TRUE;
+#else
         if (nanosleep(&php_req, &php_rem) == 0) {
             RETURN_TRUE;
         } else if (errno == EINTR) {
@@ -1854,52 +1957,48 @@ static PHP_FUNCTION(swoole_time_nanosleep) {
         } else if (errno == EINVAL) {
             php_swoole_error(E_WARNING, "nanoseconds was not in the range 0 to 999 999 999 or seconds was negative");
         }
+#endif
     }
     RETURN_TRUE;
 }
 
 static PHP_FUNCTION(swoole_time_sleep_until) {
-    double d_ts;
-    timeval tm;
-    timespec php_req, php_rem;
+    double target_secs;
+    const uint64_t ns_per_sec = 1000000000;
+    const double top_target_sec = (double) (UINT64_MAX / ns_per_sec);
 
-    if (zend_parse_parameters(ZEND_NUM_ARGS(), "d", &d_ts) == FAILURE) {
+    ZEND_PARSE_PARAMETERS_START(1, 1)
+    Z_PARAM_DOUBLE(target_secs)
+    ZEND_PARSE_PARAMETERS_END_EX(RETURN_FALSE);
+
+    if (UNEXPECTED(!(target_secs >= 0 && target_secs <= top_target_sec))) {
+        zend_argument_value_error(1, "must be between 0 and %" PRIu64, (uint64_t) top_target_sec);
+        RETURN_THROWS();
+    }
+
+    using namespace std::chrono;
+    using dseconds = duration<double>;
+
+    const auto now = system_clock::now();
+    const auto target_duration = duration_cast<system_clock::duration>(dseconds(target_secs));
+    const auto target_time = system_clock::time_point(target_duration);
+
+    if (target_time <= now) {
+        php_error_docref(NULL, E_WARNING, "Argument #1 ($timestamp) must be greater than or equal to the current time");
         RETURN_FALSE;
     }
 
-    if (gettimeofday(&tm, nullptr) != 0) {
-        RETURN_FALSE;
-    }
-
-    double c_ts = d_ts - tm.tv_sec - tm.tv_usec / 1000000.00;
-    if (c_ts < 0) {
-        php_error_docref(nullptr, E_WARNING, "Sleep until to time is less than current time");
-        RETURN_FALSE;
-    }
-
-    php_req.tv_sec = (time_t) c_ts;
-    if (php_req.tv_sec > c_ts) {
-        php_req.tv_sec--;
-    }
-    php_req.tv_nsec = (long) ((c_ts - php_req.tv_sec) * 1000000000.00);
-
-    double _time = (double) php_req.tv_sec + (double) php_req.tv_nsec / 1000000000.00;
+    const auto sleep_duration = target_time - now;
     if (Coroutine::get_current()) {
-        System::sleep(_time);
+        const double sleep_seconds = duration_cast<dseconds>(sleep_duration).count();
+        System::sleep(sleep_seconds);
     } else {
-        while (nanosleep(&php_req, &php_rem)) {
-            if (errno == EINTR) {
-                php_req.tv_sec = php_rem.tv_sec;
-                php_req.tv_nsec = php_rem.tv_nsec;
-            } else {
-                RETURN_FALSE;
-            }
-        }
+        std::this_thread::sleep_until(target_time);
     }
     RETURN_TRUE;
 }
 
-static void stream_array_to_fd_set(zval *stream_array, std::unordered_map<int, PollSocket> &fds, int event) {
+static void stream_array_to_fd_set(zval *stream_array, std::unordered_map<swSocketFd, PollSocket> &fds, int event) {
     zval *elem;
     zend_ulong index;
     zend_string *key;
@@ -1911,12 +2010,12 @@ static void stream_array_to_fd_set(zval *stream_array, std::unordered_map<int, P
     ZEND_HASH_FOREACH_KEY_VAL(Z_ARRVAL_P(stream_array), index, key, elem) {
         ZVAL_DEREF(elem);
         php_socket_t sock = php_swoole_convert_to_fd(elem);
-        if (sock < 0) {
+        if (sock < (php_socket_t)0) {
             continue;
         }
-        auto i = fds.find(sock);
+        auto i = fds.find((swSocketFd)sock);
         if (i == fds.end()) {
-            fds.emplace(sock, PollSocket(event, new zend::KeyValue(index, key, elem)));
+            fds.emplace((swSocketFd)sock, PollSocket(event, new zend::KeyValue(index, key, elem)));
         } else {
             i->second.events |= event;
         }
@@ -1976,9 +2075,7 @@ static PHP_FUNCTION(swoole_stream_select) {
     zval *r_array, *w_array, *e_array;
     zend_long sec, usec = 0;
     zend_bool secnull;
-#if PHP_VERSION_ID >= 80100
     bool usecnull = true;
-#endif
     int retval = 0;
 
     ZEND_PARSE_PARAMETERS_START(4, 5)
@@ -1987,21 +2084,15 @@ static PHP_FUNCTION(swoole_stream_select) {
     Z_PARAM_ARRAY_EX2(e_array, 1, 1, 1)
     Z_PARAM_LONG_OR_NULL(sec, secnull)
     Z_PARAM_OPTIONAL
-#if PHP_VERSION_ID >= 80100
     Z_PARAM_LONG_OR_NULL(usec, usecnull)
-#else
-    Z_PARAM_LONG(usec)
-#endif
     ZEND_PARSE_PARAMETERS_END_EX(RETURN_FALSE);
 
-#if PHP_VERSION_ID >= 80100
     if (secnull && !usecnull) {
         if (usec != 0) {
             zend_argument_value_error(5, "must be null when argument #4 ($seconds) is null");
             RETURN_THROWS();
         }
     }
-#endif
 
     double timeout = -1;
     if (!secnull) {
@@ -2015,7 +2106,7 @@ static PHP_FUNCTION(swoole_stream_select) {
         timeout = (double) sec + ((double) usec / 1000000);
     }
 
-    std::unordered_map<int, PollSocket> fds;
+    std::unordered_map<swSocketFd, PollSocket> fds;
 
     if (r_array != nullptr) {
         stream_array_to_fd_set(r_array, fds, SW_EVENT_READ);
@@ -2029,7 +2120,7 @@ static PHP_FUNCTION(swoole_stream_select) {
         stream_array_to_fd_set(e_array, fds, SW_EVENT_ERROR);
     }
 
-    if (fds.size() == 0) {
+    if (fds.empty()) {
         php_error_docref(nullptr, E_WARNING, "No stream arrays were passed");
         RETURN_FALSE;
     }
@@ -2096,7 +2187,7 @@ static PHP_FUNCTION(swoole_stream_select) {
 }
 
 static void hook_func(const char *name, size_t l_name, zif_handler handler, zend_internal_arg_info *arg_info) {
-    auto *rf = static_cast<PhpFunc *>(zend_hash_str_find_ptr(tmp_function_table, name, l_name));
+    auto *rf = static_cast<PhpFunc *>(zend_hash_str_find_ptr(hook_function_table, name, l_name));
     bool use_php_func = false;
     /**
      * use php library function
@@ -2105,16 +2196,21 @@ static void hook_func(const char *name, size_t l_name, zif_handler handler, zend
         handler = PHP_FN(swoole_user_func_handler);
         use_php_func = true;
     }
+
     if (rf) {
         rf->function->internal_function.handler = handler;
         if (arg_info) {
             rf->function->internal_function.arg_info = arg_info;
         }
+        if (use_php_func) {
+            init_php_func_cache(rf, rf->function->common.function_name);
+        }
         return;
     }
 
-    auto *zf = static_cast<zend_function *>(zend_hash_str_find_ptr(EG(function_table), name, l_name));
+    auto *zf = zend::get_function(name, l_name);
     if (zf == nullptr) {
+        swoole_warning("The function named `%s` is not found", name);
         return;
     }
 
@@ -2125,57 +2221,43 @@ static void hook_func(const char *name, size_t l_name, zif_handler handler, zend
 
     auto fn_name = std::string(fn_str->val, fn_str->len);
 
-    rf->ori_handler = zf->internal_function.handler;
-    rf->ori_arg_info = zf->internal_function.arg_info;
-
-    if (sw_is_main_thread()) {
-        ori_func_handlers.set(fn_name, rf->ori_handler);
-        ori_func_arg_infos.set(fn_name, rf->ori_arg_info);
+    if (!ori_func_arg_infos.exists(fn_name)) {
+        ori_func_handlers.set(fn_name, zf->internal_function.handler);
+        ori_func_arg_infos.set(fn_name, zf->internal_function.arg_info);
     }
+    rf->ori_handler = ori_func_handlers.get(fn_name);
+    rf->ori_arg_info = ori_func_arg_infos.get(fn_name);
 
     zf->internal_function.handler = handler;
     if (arg_info) {
-        zf->internal_function.arg_info = copy_arginfo(zf, arg_info);
+        zf->internal_function.arg_info = copy_arginfo(&zf->internal_function, arg_info);
         rf->arg_info_copy = zf->internal_function.arg_info;
     }
 
     if (use_php_func) {
-        char func[128];
-        memcpy(func, ZEND_STRL("swoole_"));
-        memcpy(func + 7, fn_str->val, fn_str->len);
-
-        ZVAL_STRINGL(&rf->name, func, fn_str->len + 7);
-        auto fci_cache = sw_callable_create(&rf->name);
-        if (!fci_cache) {
-            return;
-        }
-        rf->fci_cache = fci_cache;
+        init_php_func_cache(rf, fn_str);
     }
 
-    zend_hash_add_ptr(tmp_function_table, fn_str, rf);
+    zend_hash_add_ptr(hook_function_table, fn_str, rf);
 }
 
 static void unhook_func(const char *name, size_t l_name) {
-    auto *rf = static_cast<PhpFunc *>(zend_hash_str_find_ptr(tmp_function_table, name, l_name));
+    auto *rf = static_cast<PhpFunc *>(zend_hash_str_find_ptr(hook_function_table, name, l_name));
     if (rf == nullptr) {
         return;
-    }
-    if (rf->arg_info_copy) {
-        free_arg_info(&rf->function->internal_function);
-        rf->arg_info_copy = nullptr;
     }
     rf->function->internal_function.handler = rf->ori_handler;
     rf->function->internal_function.arg_info = rf->ori_arg_info;
 }
 
-php_stream *php_swoole_create_stream_from_socket(php_socket_t _fd, int domain, int type, int protocol STREAMS_DC) {
+php_stream *php_swoole_create_stream_from_socket(swSocketFd _fd, int domain, int type, int protocol STREAMS_DC) {
     auto *abstract = new NetStream();
-    abstract->socket = std::make_shared<Socket>(_fd, domain, type, protocol);
+    abstract->socket = std::make_shared<SocketImpl>(_fd, domain, type, protocol);
     if (FG(default_socket_timeout) > 0) {
         abstract->socket->set_timeout((double) FG(default_socket_timeout));
     }
     abstract->stream.timeout.tv_sec = FG(default_socket_timeout);
-    abstract->stream.socket = abstract->socket->get_fd();
+    abstract->stream.socket = (int)abstract->socket->get_fd();
     abstract->blocking = true;
 
     php_stream *stream = php_stream_alloc_rel(&socket_ops, abstract, nullptr, "r+");
@@ -2189,11 +2271,89 @@ php_stream *php_swoole_create_stream_from_socket(php_socket_t _fd, int domain, i
     return stream;
 }
 
+zend_string *php_async_socket_error_str(long err) {
+    const char *errstr = swoole_strerror(err);
+    return zend_string_init(errstr, strlen(errstr), 0);
+}
+
+int php_async_socket_connect_to_host(const char *host,
+                                     unsigned short port,
+                                     int socktype,
+                                     int asynchronous,
+                                     struct timeval *timeout,
+                                     zend_string **error_string,
+                                     int *error_code,
+                                     const char *bindto,
+                                     unsigned short bindport,
+                                     long sockopts) {
+    if (!swoole_coroutine_is_in()) {
+        php_swoole_fatal_error(E_WARNING, "This API must be called in coroutine");
+        return -1;
+    }
+
+    auto domain = swoole::network::Address::verify_ip(AF_INET6, host) ? AF_INET6 : AF_INET;
+    auto sock = swoole_coroutine_socket(domain, SOCK_STREAM, 0);
+    if (sock < 0) {
+        return -1;
+    }
+
+    auto sockobj = swoole_coroutine_get_socket_object(sock);
+    if (bindto) {
+        if (!sockobj->bind(bindto, bindport)) {
+            php_swoole_fatal_error(E_WARNING,
+                                   "Failed to bind to '%s:%d', system said: %s",
+                                   bindto,
+                                   bindport,
+                                   swoole_strerror(sockobj->errCode));
+        }
+    }
+
+#ifdef SO_BROADCAST
+    if (sockopts & STREAM_SOCKOP_SO_BROADCAST) {
+        sockobj->set_option(SOL_SOCKET, SO_BROADCAST, 1);
+    }
+#endif
+
+#ifdef TCP_NODELAY
+    if (sockopts & STREAM_SOCKOP_TCP_NODELAY) {
+        sockobj->set_option(IPPROTO_TCP, TCP_NODELAY, 1);
+    }
+#endif
+
+    if (timeout) {
+        sockobj->set_timeout(timeout, SW_TIMEOUT_ALL);
+    }
+
+    if (!sockobj->connect(host, port)) {
+        if (error_code) {
+            *error_code = sockobj->errCode;
+        }
+        if (error_string) {
+            *error_string = php_async_socket_error_str(sockobj->errCode);
+        }
+        if (sockobj->errCode == SW_ERROR_DNSLOOKUP_RESOLVE_FAILED) {
+            php_swoole_fatal_error(E_WARNING, "getaddrinfo for '%s' failed, error: %s", host, sockobj->get_err());
+        }
+        swoole_coroutine_close(sock);
+        return -1;
+    }
+
+    return sock;
+}
+
+int php_async_socket_poll(php_socket_t fd, int events, int timeout) {
+    auto sockobj = swoole_coroutine_get_socket_object(fd);
+    if (!sockobj) {
+        return -1;
+    }
+    return sockobj->poll(events & POLLOUT ? SW_EVENT_WRITE : SW_EVENT_READ, timeout / 1000.0);
+}
+
 php_stream *php_swoole_create_stream_from_pipe(int fd, const char *mode, const char *persistent_id STREAMS_DC) {
-#if PHP_VERSION_ID >= 80200
-    return _sw_php_stream_fopen_from_fd(fd, mode, persistent_id, false STREAMS_CC);
+#ifdef _WIN32
+    return php_stream_fopen_from_fd(fd, mode, persistent_id);
 #else
-    return _sw_php_stream_fopen_from_fd(fd, mode, persistent_id STREAMS_CC);
+    return _sw_php_stream_fopen_from_fd(fd, mode, persistent_id, false STREAMS_CC);
 #endif
 }
 
@@ -2202,28 +2362,20 @@ php_stream_ops *php_swoole_get_ori_php_stream_stdio_ops() {
 }
 
 zif_handler php_swoole_get_original_handler(const char *name, size_t len) {
-    if (sw_is_main_thread()) {
-        auto *rf = static_cast<PhpFunc *>(zend_hash_str_find_ptr(tmp_function_table, name, len));
-        if (rf) {
-            return rf->ori_handler;
-        }
-    } else {
-        zif_handler handler = ori_func_handlers.get(std::string(name, len));
-        if (handler) {
-            return handler;
-        }
-        auto *zf = static_cast<zend_function *>(zend_hash_str_find_ptr(EG(function_table), name, len));
-        if (zf && zf->type == ZEND_INTERNAL_FUNCTION && zf->internal_function.handler) {
-            return zf->internal_function.handler;
-        }
+    zif_handler handler = ori_func_handlers.get(std::string(name, len));
+    if (handler) {
+        return handler;
     }
-
+    auto *zf = zend::get_function(name, len);
+    if (zf && zf->type == ZEND_INTERNAL_FUNCTION && zf->internal_function.handler) {
+        return zf->internal_function.handler;
+    }
     return nullptr;
 }
 
 static PHP_FUNCTION(swoole_stream_socket_pair) {
     zend_long domain, type, protocol;
-    php_socket_t pair[2];
+    swSocketFd pair[2];
 
     ZEND_PARSE_PARAMETERS_START(3, 3)
     Z_PARAM_LONG(domain)
@@ -2236,18 +2388,26 @@ static PHP_FUNCTION(swoole_stream_socket_pair) {
         RETURN_FALSE;
     }
 
-    array_init(return_value);
-
     php_swoole_check_reactor();
 
     php_stream *s1 = php_swoole_create_stream_from_socket(pair[0], domain, type, protocol STREAMS_CC);
     php_stream *s2 = php_swoole_create_stream_from_socket(pair[1], domain, type, protocol STREAMS_CC);
+    if (s1 == nullptr || s2 == nullptr) {
+        if (s1) {
+            php_stream_close(s1);
+        }
+        if (s2) {
+            php_stream_close(s2);
+        }
+        RETURN_FALSE;
+    }
 
     /* set the __exposed flag.
      * php_stream_to_zval() does, add_next_index_resource() does not */
     php_stream_auto_cleanup(s1);
     php_stream_auto_cleanup(s2);
 
+    array_init(return_value);
     add_next_index_resource(return_value, s1->res);
     add_next_index_resource(return_value, s2->res);
 }
@@ -2260,8 +2420,8 @@ static PHP_FUNCTION(swoole_user_func_handler) {
         return;
     }
 
-    auto *rf = static_cast<PhpFunc *>(zend_hash_find_ptr(tmp_function_table, fn_str));
-    if (!rf) {
+    auto *rf = static_cast<PhpFunc *>(zend_hash_find_ptr(hook_function_table, fn_str));
+    if (!rf || !rf->fci_cache) {
         zend_throw_exception_ex(swoole_exception_ce, SW_ERROR_UNDEFINED_BEHAVIOR, "%s func not exists", fn_str->val);
         return;
     }
@@ -2275,6 +2435,17 @@ static PHP_FUNCTION(swoole_user_func_handler) {
     fci.named_params = nullptr;
     ZVAL_UNDEF(&fci.function_name);
     zend_call_function(&fci, rf->fci_cache->ptr());
+}
+
+static void init_php_func_cache(PhpFunc *rf, zend_string *fn_str) {
+    if (rf->fci_cache) {
+        return;
+    }
+
+    std::string func("swoole_");
+    func.append(ZSTR_VAL(fn_str), ZSTR_LEN(fn_str));
+    ZVAL_STRINGL(&rf->name, func.c_str(), func.length());
+    rf->fci_cache = sw_callable_create(&rf->name);
 }
 
 zend_class_entry *find_class_entry(const char *name, size_t length) {

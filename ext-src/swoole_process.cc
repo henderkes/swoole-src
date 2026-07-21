@@ -28,7 +28,12 @@ BEGIN_EXTERN_C()
 #include "stubs/php_swoole_process_arginfo.h"
 END_EXTERN_C()
 
-using namespace swoole;
+using swoole::MsgQueue;
+using swoole::QueueNode;
+using swoole::Reactor;
+using swoole::Server;
+using swoole::UnixSocket;
+using swoole::Worker;
 
 zend_class_entry *swoole_process_ce;
 static zend_object_handlers swoole_process_handlers;
@@ -83,7 +88,9 @@ static void php_swoole_process_free_object(zend_object *object) {
         if (_pipe && !worker->shared) {
             delete _pipe;
         }
-        delete worker->queue;
+        if (worker->queue && !worker->shared) {
+            delete worker->queue;
+        }
         delete worker;
     }
 
@@ -332,7 +339,8 @@ static PHP_METHOD(swoole_process, __construct) {
             if (!_pipe->ready()) {
                 zend_throw_exception(swoole_exception_ce, "failed to create unix soccket", errno);
                 delete _pipe;
-                efree(process);
+                delete process;
+                po->worker = nullptr;
                 RETURN_FALSE;
             }
 
@@ -400,6 +408,7 @@ static PHP_METHOD(swoole_process, useQueue) {
     if (capacity > 0) {
         queue->set_capacity(capacity);
     }
+    delete process->queue;
     process->queue = queue;
     process->msgqueue_mode = mode;
     zend_update_property_long(swoole_process_ce, SW_Z8_OBJ_P(ZEND_THIS), ZEND_STRL("msgQueueId"), queue->get_id());
@@ -678,6 +687,7 @@ int php_swoole_process_start(Worker *process, zval *zobject) {
     auto po = php_swoole_process_fetch_object(zobject);
     // eventloop create
     if (po->enable_coroutine && php_swoole_reactor_init() < 0) {
+        sw_callable_free(fci_cache);
         return SW_ERR;
     }
     // main function
@@ -710,7 +720,7 @@ static PHP_METHOD(swoole_process, start) {
     } else if (pid > 0) {
         process->pid = pid;
         process->child_process = 0;
-        zend_update_property_long(swoole_server_ce, SW_Z8_OBJ_P(ZEND_THIS), ZEND_STRL("pid"), process->pid);
+        zend_update_property_long(swoole_process_ce, SW_Z8_OBJ_P(ZEND_THIS), ZEND_STRL("pid"), process->pid);
         RETURN_LONG(pid);
     } else {
         process->child_process = 1;
@@ -726,6 +736,11 @@ static PHP_METHOD(swoole_process, read) {
     Z_PARAM_OPTIONAL
     Z_PARAM_LONG(buf_size)
     ZEND_PARSE_PARAMETERS_END_EX(RETURN_FALSE);
+
+    if (buf_size <= 0) {
+        php_swoole_fatal_error(E_WARNING, "size must be greater than 0");
+        RETURN_FALSE;
+    }
 
     const Worker *process = php_swoole_process_get_and_check_worker(ZEND_THIS);
     if (process->pipe_current == nullptr) {
@@ -754,10 +769,6 @@ static PHP_METHOD(swoole_process, read) {
 static PHP_METHOD(swoole_process, write) {
     char *data = nullptr;
     size_t data_len = 0;
-
-    if (zend_parse_parameters(ZEND_NUM_ARGS(), "s", &data, &data_len) == FAILURE) {
-        RETURN_FALSE;
-    }
 
     ZEND_PARSE_PARAMETERS_START(1, 1)
     Z_PARAM_STRING(data, data_len)
@@ -903,16 +914,26 @@ static PHP_METHOD(swoole_process, exec) {
     exec_args[0] = sw_strdup(execfile);
     int i = 1;
 
-    SW_HASHTABLE_FOREACH_START(Z_ARRVAL_P(args), value)
-    convert_to_string(value);
-    Z_TRY_ADDREF_P(value);
-    exec_args[i] = Z_STRVAL_P(value);
-    i++;
-    SW_HASHTABLE_FOREACH_END();
+    std::vector<zend_string *> zstr_args;
+    zstr_args.reserve(exec_argc);
+
+    ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(args), value) {
+        zend_string *arg_str = zval_get_string(value);
+        zstr_args.push_back(arg_str);
+        exec_args[i] = ZSTR_VAL(arg_str);
+        i++;
+    }
+    ZEND_HASH_FOREACH_END();
+
     exec_args[i] = nullptr;
 
     if (execv(execfile, exec_args) < 0) {
         php_swoole_sys_error(E_WARNING, "execv(%s) failed", execfile);
+        sw_free(exec_args[0]);
+        for (auto *s : zstr_args) {
+            zend_string_release(s);
+        }
+        efree(exec_args);
         RETURN_FALSE;
     } else {
         RETURN_TRUE;
@@ -1040,7 +1061,7 @@ static PHP_METHOD(swoole_process, exit) {
         swoole_event_free();
     }
 
-    exit(ret_code);
+    exit(static_cast<int>(ret_code));
 }
 
 static PHP_METHOD(swoole_process, close) {

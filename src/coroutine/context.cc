@@ -17,9 +17,11 @@
 #include "swoole_coroutine_context.h"
 
 #ifdef SW_CONTEXT_PROTECT_STACK_PAGE
+#ifndef _WIN32
 #include <sys/mman.h>
 #if !defined(MAP_ANONYMOUS) && defined(MAP_ANON)
 #define MAP_ANONYMOUS MAP_ANON
+#endif
 #endif
 #endif
 
@@ -39,14 +41,18 @@ Context::Context(size_t stack_size, CoroutineFunc fn, void *private_data)
     int mapflags = MAP_PRIVATE | MAP_ANONYMOUS;
 #ifdef __OpenBSD__
     // no-op for Linux and NetBSD, not to enable on FreeBSD as the semantic differs.
-    // However necessary on OpenBSD.
+    // However, necessary on OpenBSD.
     mapflags |= MAP_STACK;
 #endif
     stack_ = (char *) ::mmap(0, stack_size_, PROT_READ | PROT_WRITE, mapflags, -1, 0);
 #else
     stack_ = (char *) sw_malloc(stack_size_);
 #endif
+#ifdef SW_CONTEXT_PROTECT_STACK_PAGE
+    if (stack_ == MAP_FAILED) {
+#else
     if (!stack_) {
+#endif
         swoole_fatal_error(SW_ERROR_MALLOC_FAIL, "failed to malloc stack memory.");
         exit(254);
     }

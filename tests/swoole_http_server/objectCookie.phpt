@@ -1,5 +1,5 @@
 --TEST--
-swoole_http_cookie: new cookie
+swoole_http_server: new cookie
 --SKIPIF--
 <?php require __DIR__ . '/../include/skipif.inc'; ?>
 --FILE--
@@ -45,5 +45,5 @@ array(2) {
   [0]=>
   string(152) "key1=val1; expires=%s; Max-Age=84600; path=/; domain=id.test.com; secure; HttpOnly; SameSite=None; Priority=High; Partitioned"
   [1]=>
-  string(62) "key1=deleted; expires=%s; Max-Age=0"
+  string(151) "key1=deleted; expires=%s; Max-Age=0; path=/; domain=id.test.com; secure; HttpOnly; SameSite=None; Priority=High; Partitioned"
 }

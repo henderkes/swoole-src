@@ -18,8 +18,6 @@
 
 #include "swoole.h"
 
-#ifdef SW_USE_OPENSSL
-
 #include <unordered_map>
 #include <string>
 
@@ -174,11 +172,11 @@ struct SSLContext {
     }
 
     bool create();
-    bool set_capath();
-    bool set_ciphers();
-    bool set_client_certificate();
-    bool set_ecdh_curve();
-    bool set_dhparam();
+    bool set_capath() const;
+    bool set_ciphers() const;
+    bool set_client_certificate() const;
+    bool set_ecdh_curve() const;
+    bool set_dhparam() const;
     ~SSLContext();
 };
 }  // namespace swoole
@@ -191,5 +189,3 @@ const char *swoole_ssl_get_error();
 int swoole_ssl_get_ex_connection_index();
 int swoole_ssl_get_ex_port_index();
 std::string swoole_ssl_get_version_message();
-
-#endif

@@ -17,7 +17,6 @@
   +----------------------------------------------------------------------+
 */
 
-#include "swoole.h"
 #include "swoole_memory.h"
 #include "swoole_channel.h"
 #include "swoole_lock.h"
@@ -51,8 +50,8 @@ Channel *Channel::make(size_t size, size_t maxlen, int flags) {
         return nullptr;
     }
 
-    auto *object = (Channel *) mem;
-    mem = (char *) mem + sizeof(Channel);
+    auto *object = static_cast<Channel *>(mem);
+    mem = static_cast<char *>(mem) + sizeof(Channel);
 
     *object = {};
 
@@ -62,17 +61,23 @@ Channel *Channel::make(size_t size, size_t maxlen, int flags) {
     object->maxlen = maxlen;
     object->flags = flags;
 
-    // use lock
     if (flags & SW_CHAN_LOCK) {
-        // init lock
-        object->lock = new Mutex(Mutex::PROCESS_SHARED);
+        object->lock = new Mutex(true);
     }
-    // use notify
+
     if (flags & SW_CHAN_NOTIFY) {
         object->notify_pipe = new Pipe(true);
-        if (!object->notify_pipe->ready()) {
+        if (sw_unlikely(!object->notify_pipe->ready())) {
             swoole_warning("notify_fd init failed");
             delete object->notify_pipe;
+            if (object->lock) {
+                delete object->lock;
+            }
+            if (flags & SW_CHAN_SHM) {
+                sw_shm_free(object);
+            } else {
+                sw_free(object);
+            }
             return nullptr;
         }
     }
@@ -84,8 +89,11 @@ Channel *Channel::make(size_t size, size_t maxlen, int flags) {
  * push data(no lock)
  */
 int Channel::in(const void *in_data, int data_length) {
+    if (sw_unlikely(data_length < 0 || data_length > maxlen)) {
+        return SW_ERR;
+    }
     assert(data_length <= maxlen);
-    if (full()) {
+    if (sw_unlikely(full())) {
         return SW_ERR;
     }
     ChannelSlice *item;
@@ -93,13 +101,13 @@ int Channel::in(const void *in_data, int data_length) {
 
     if (tail < head) {
         // no enough memory space
-        if ((head - tail) < msize) {
+        if (sw_unlikely((head - tail) < msize)) {
             return SW_ERR;
         }
-        item = (ChannelSlice *) ((char *) mem + tail);
+        item = reinterpret_cast<ChannelSlice *>(static_cast<char *>(mem) + tail);
         tail += msize;
     } else {
-        item = (ChannelSlice *) ((char *) mem + tail);
+        item = reinterpret_cast<ChannelSlice *>(static_cast<char *>(mem) + tail);
         tail += msize;
         if (tail >= (off_t) size) {
             tail = 0;
@@ -117,11 +125,14 @@ int Channel::in(const void *in_data, int data_length) {
  * pop data(no lock)
  */
 int Channel::out(void *out_buf, int buffer_length) {
-    if (empty()) {
+    if (sw_unlikely(empty())) {
         return SW_ERR;
     }
 
-    auto *item = (ChannelSlice *) ((char *) mem + head);
+    auto *item = reinterpret_cast<ChannelSlice *>(static_cast<char *>(mem) + head);
+    if (sw_unlikely(buffer_length < item->length)) {
+        return SW_ERR;
+    }
     assert(buffer_length >= item->length);
     memcpy(out_buf, item->data, item->length);
     head += (item->length + sizeof(item->length));
@@ -137,17 +148,25 @@ int Channel::out(void *out_buf, int buffer_length) {
 /**
  * peek data
  */
-int Channel::peek(void *out, int buffer_length) {
-    if (empty()) {
+int Channel::peek(void *out, int buffer_length) const {
+    assert(flags & SW_CHAN_LOCK);
+    if (sw_unlikely(!(flags & SW_CHAN_LOCK) || lock == nullptr)) {
         return SW_ERR;
     }
 
-    int length;
     lock->lock();
-    auto *item = (ChannelSlice *) ((char *) mem + head);
+    if (sw_unlikely(empty())) {
+        lock->unlock();
+        return SW_ERR;
+    }
+    auto *item = reinterpret_cast<ChannelSlice *>(static_cast<char *>(mem) + head);
+    if (sw_unlikely(buffer_length < item->length)) {
+        lock->unlock();
+        return SW_ERR;
+    }
     assert(buffer_length >= item->length);
     memcpy(out, item->data, item->length);
-    length = item->length;
+    int length = item->length;
     lock->unlock();
 
     return length;
@@ -156,19 +175,19 @@ int Channel::peek(void *out, int buffer_length) {
 /**
  * wait notify
  */
-int Channel::wait() {
+int Channel::wait() const {
     assert(flags & SW_CHAN_NOTIFY);
     uint64_t value;
-    return notify_pipe->read(&value, sizeof(value));
+    return notify_pipe->read(&value, sizeof(value)) > 0 ? SW_OK : SW_ERR;
 }
 
 /**
  * new data coming, notify to customer
  */
-int Channel::notify() {
+int Channel::notify() const {
     assert(flags & SW_CHAN_NOTIFY);
     uint64_t value = 1;
-    return notify_pipe->write(&value, sizeof(value));
+    return notify_pipe->write(&value, sizeof(value)) == sizeof(value) ? SW_OK : SW_ERR;
 }
 
 /**
@@ -211,15 +230,15 @@ int Channel::pop(void *out_buf, int buffer_length) {
     return n;
 }
 
-void Channel::print() {
+void Channel::print() const {
     printf("Channel\n{\n"
            "    off_t head = %ld;\n"
            "    off_t tail = %ld;\n"
-           "    size_t size = %ld;\n"
+           "    size_t size = %zu;\n"
            "    char head_tag = %d;\n"
            "    char tail_tag = %d;\n"
            "    int num = %d;\n"
-           "    size_t bytes = %ld;\n"
+           "    size_t bytes = %zu;\n"
            "    int flag = %d;\n"
            "    int maxlen = %d;\n"
            "\n}\n",

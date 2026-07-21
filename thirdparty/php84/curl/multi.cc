@@ -48,8 +48,6 @@ bool swoole_curl_multi_is_in_coroutine(php_curlm *mh) {
 }
 
 /* CurlMultiHandle class */
-zend_class_entry *swoole_coroutine_curl_multi_handle_ce;
-
 static inline php_curlm *curl_multi_from_obj(zend_object *obj) {
     return (php_curlm *) ((char *) (obj) -XtOffsetOf(php_curlm, std));
 }
@@ -90,6 +88,10 @@ PHP_FUNCTION(swoole_native_curl_multi_add_handle) {
 
     mh = Z_CURL_MULTI_P(z_mh);
     ch = swoole_curl_get_handle(z_ch);
+    if (!ch) {
+        SAVE_CURLM_ERROR(mh, CURLM_BAD_EASY_HANDLE);
+        RETURN_LONG(CURLM_BAD_EASY_HANDLE);
+    }
 
     if (!(swoole_curl_multi_is_in_coroutine(mh))) {
         swoole_fatal_error(SW_ERROR_WRONG_OPERATION,
@@ -171,7 +173,7 @@ PHP_FUNCTION(swoole_native_curl_multi_remove_handle) {
 
     ch = Z_CURL_P(z_ch);
     auto handle = swoole::curl::get_handle(ch->cp);
-    if (handle && handle->multi) {
+    if (handle && handle->multi == mh->multi) {
         error = mh->multi->remove_handle(handle);
     } else {
         error = curl_multi_remove_handle(mh->multi, ch->cp);
@@ -206,10 +208,17 @@ PHP_FUNCTION(swoole_native_curl_multi_select) {
         RETURN_FALSE;
     }
 
+#if PHP_VERSION_ID >= 80500
+    if (!(timeout >= 0.0 && timeout <= (INT_MAX / 1000.0))) {
+        zend_argument_value_error(2, "must be between 0 and %f", INT_MAX / 1000.0);
+        RETURN_THROWS();
+    }
+#else
     if (!(timeout >= 0.0 && timeout <= ((double) INT_MAX / 1000.0))) {
         zend_argument_value_error(2, "must be between 0 and %d", (int) ceilf((double) INT_MAX / 1000));
         RETURN_THROWS();
     }
+#endif
 
     RETURN_LONG(mh->multi->select(mh, timeout));
 }
@@ -376,31 +385,13 @@ PHP_FUNCTION(swoole_native_curl_multi_errno) {
 }
 /* }}} */
 
-/* {{{ return string describing error code */
-PHP_FUNCTION(swoole_native_curl_multi_strerror) {
-    zend_long code;
-    const char *str;
-
-    ZEND_PARSE_PARAMETERS_START(1, 1)
-    Z_PARAM_LONG(code)
-    ZEND_PARSE_PARAMETERS_END();
-
-    str = curl_multi_strerror((CURLMcode) code);
-    if (str) {
-        RETURN_STRING(str);
-    } else {
-        RETURN_NULL();
-    }
-}
-/* }}} */
-
 static int _php_server_push_callback(
     CURL *parent_ch, CURL *easy, size_t num_headers, struct curl_pushheaders *push_headers, void *userp) /* {{{ */
 {
     php_curl *ch;
     php_curl *parent;
     php_curlm *mh = (php_curlm *) userp;
-    size_t rval = CURL_PUSH_DENY;
+    int rval = CURL_PUSH_DENY;
     zval *pz_parent_ch = NULL;
     zval pz_ch;
     zval headers;
@@ -423,11 +414,20 @@ static int _php_server_push_callback(
         handle->multi = parent_handle->multi;
     }
 
+#if PHP_VERSION_ID >= 80500
+    array_init_size(&headers, num_headers);
+    zend_hash_real_init_packed(Z_ARRVAL(headers));
+    for (size_t i = 0; i < num_headers; i++) {
+        char *header = curl_pushheader_bynum(push_headers, i);
+        add_index_string(&headers, i, header);
+    }
+#else
     array_init(&headers);
     for (size_t i = 0; i < num_headers; i++) {
         char *header = curl_pushheader_bynum(push_headers, i);
         add_next_index_string(&headers, header);
     }
+#endif
 
     ZEND_ASSERT(pz_parent_ch);
     zval call_args[3] = {*pz_parent_ch, pz_ch, headers};
@@ -436,7 +436,7 @@ static int _php_server_push_callback(
     zval_ptr_dtor_nogc(&headers);
 
     if (!Z_ISUNDEF(retval)) {
-        if (CURL_PUSH_DENY != zval_get_long(&retval)) {
+        if (CURL_PUSH_DENY != swoole_curl_get_long(&retval)) {
             rval = CURL_PUSH_OK;
             zend_llist_add_element(&mh->easyh, &pz_ch);
         } else {
@@ -625,11 +625,15 @@ static HashTable *swoole_curl_multi_get_gc(zend_object *object, zval **table, in
 
     zend_get_gc_buffer_use(gc_buffer, table, n);
 
+#if PHP_VERSION_ID >= 80500
+    return NULL;
+#else
     return zend_std_get_properties(object);
+#endif
 }
 
 void curl_multi_register_class(const zend_function_entry *method_entries) {
-    swoole_coroutine_curl_multi_handle_ce = curl_multi_ce;
+    swoole_coroutine_curl_multi_handle_ce = php_curl_multi_ce;
     swoole_coroutine_curl_multi_handle_ce->create_object = swoole_curl_multi_create_object;
 
     memcpy(&swoole_coroutine_curl_multi_handle_handlers, &std_object_handlers, sizeof(zend_object_handlers));

@@ -20,11 +20,61 @@
 #include <string>
 #include <dirent.h>
 #include <algorithm>
+#include <cctype>
 #include <sstream>
+#include <regex>
 
 namespace swoole {
 namespace http_server {
-bool StaticHandler::is_modified(const std::string &date_if_modified_since) {
+static std::string html_escape(const std::string &value) {
+    std::string escaped;
+    escaped.reserve(value.length());
+
+    for (const char c : value) {
+        switch (c) {
+        case '&':
+            escaped.append("&amp;");
+            break;
+        case '<':
+            escaped.append("&lt;");
+            break;
+        case '>':
+            escaped.append("&gt;");
+            break;
+        case '"':
+            escaped.append("&quot;");
+            break;
+        case '\'':
+            escaped.append("&#39;");
+            break;
+        default:
+            escaped.push_back(c);
+            break;
+        }
+    }
+
+    return escaped;
+}
+
+static std::string percent_encode_path_segment(const std::string &value) {
+    static constexpr char hex[] = "0123456789ABCDEF";
+    std::string encoded;
+    encoded.reserve(value.length());
+
+    for (const unsigned char c : value) {
+        if (isalnum(c) || c == '-' || c == '.' || c == '_' || c == '~') {
+            encoded.push_back(c);
+        } else {
+            encoded.push_back('%');
+            encoded.push_back(hex[c >> 4]);
+            encoded.push_back(hex[c & 0x0f]);
+        }
+    }
+
+    return encoded;
+}
+
+bool StaticHandler::is_modified(const std::string &date_if_modified_since) const {
     char date_tmp[64];
     if (date_if_modified_since.empty() || date_if_modified_since.length() > sizeof(date_tmp) - 1) {
         return false;
@@ -48,7 +98,7 @@ bool StaticHandler::is_modified(const std::string &date_if_modified_since) {
     return date_format && mktime(&tm3) - (time_t) serv->timezone_ >= get_file_mtime();
 }
 
-bool StaticHandler::is_modified_range(const std::string &date_range) {
+bool StaticHandler::is_modified_range(const std::string &date_range) const {
     if (date_range.empty()) {
         return false;
     }
@@ -78,7 +128,7 @@ std::string StaticHandler::get_date() {
     return date_;
 }
 
-std::string StaticHandler::get_date_last_modified() {
+std::string StaticHandler::get_date_last_modified() const {
     char date_last_modified[64];
     time_t file_mtime = get_file_mtime();
     tm *tm2 = gmtime(&file_mtime);
@@ -91,12 +141,19 @@ bool StaticHandler::get_absolute_path() {
     if (!realpath(filename, abs_path)) {
         return false;
     }
-    strncpy(filename, abs_path, sizeof(abs_path));
-    l_filename = strlen(filename);
+
+    size_t abs_path_len = strlen(abs_path);
+    if (abs_path_len >= PATH_MAX) {
+        return false;
+    }
+    memcpy(filename, abs_path, abs_path_len + 1);
+    l_filename = abs_path_len;
     return true;
 }
 
-bool StaticHandler::hit() {
+bool StaticHandler::try_serve() {
+    serv->apply_rewrite_rules(this);
+
     char *p = filename;
     const char *url = request_url.c_str();
     size_t url_length = request_url.length();
@@ -184,7 +241,7 @@ bool StaticHandler::hit() {
     return true;
 }
 
-bool StaticHandler::hit_index_file() {
+bool StaticHandler::try_serve_index_file() {
     if (serv->http_index_files && !serv->http_index_files->empty() && is_dir()) {
         if (!get_dir_files()) {
             return false;
@@ -207,6 +264,7 @@ size_t StaticHandler::make_index_page(String *buffer) {
     if (dir_path.back() != '/') {
         dir_path.append("/");
     }
+    const std::string escaped_dir_path = html_escape(dir_path);
 
     buffer->format_impl(String::FORMAT_APPEND | String::FORMAT_GROW,
                         "<html>\n"
@@ -215,18 +273,20 @@ size_t StaticHandler::make_index_page(String *buffer) {
                         "</head>\n"
                         "<body>\n" SW_HTTP_PAGE_CSS "<h1>Index of %s</h1>"
                         "\t<ul>\n",
-                        dir_path.c_str(),
-                        dir_path.c_str());
+                        escaped_dir_path.c_str(),
+                        escaped_dir_path.c_str());
 
     for (const auto &dir_file : dir_files) {
         if (dir_file == "." || (dir_path == "/" && dir_file == "..")) {
             continue;
         }
+        std::string escaped_href = escaped_dir_path + percent_encode_path_segment(dir_file);
+        std::string escaped_name = html_escape(dir_file);
+
         buffer->format_impl(String::FORMAT_APPEND | String::FORMAT_GROW,
-                            "\t\t<li><a href=%s%s>%s</a></li>\n",
-                            dir_path.c_str(),
-                            dir_file.c_str(),
-                            dir_file.c_str());
+                            "\t\t<li><a href=\"%s\">%s</a></li>\n",
+                            escaped_href.c_str(),
+                            escaped_name.c_str());
     }
 
     buffer->append(SW_STRL("\t</ul>\n" SW_HTTP_POWER_BY "</body>\n</html>\n"));
@@ -243,25 +303,29 @@ bool StaticHandler::get_dir_files() {
         return false;
     }
 
-    DIR *dir = opendir(filename);
+    DIR *dir = sw_opendir(filename);
     if (dir == nullptr) {
         return false;
     }
 
     struct dirent *ptr;
-    while ((ptr = readdir(dir)) != nullptr) {
+    while ((ptr = sw_readdir(dir)) != nullptr) {
         dir_files.insert(ptr->d_name);
     }
 
-    closedir(dir);
+    ::sw_closedir(dir);
 
     return true;
 }
 
 bool StaticHandler::set_filename(const std::string &_filename) {
     char *p = filename + l_filename;
+    const size_t separator_len = (*p == '/') ? 0 : 1;
+    if (l_filename + separator_len + _filename.length() >= PATH_MAX) {
+        return false;
+    }
 
-    if (*p != '/') {
+    if (separator_len) {
         *p = '/';
         p += 1;
     }
@@ -436,6 +500,25 @@ void StaticHandler::parse_range(const char *range, const char *if_range) {
     }
 }
 }  // namespace http_server
+
+void Server::add_rewrite_rule(const std::string &pattern, const std::string &replacement) {
+    if (rewrite_rules == nullptr) {
+        rewrite_rules = std::make_shared<std::vector<http_server::RewriteRule>>();
+    }
+
+    http_server::RewriteRule rule;
+    rule.replacement = replacement;
+
+    if (pattern.length() >= 2 && pattern.at(0) == '~' && pattern.at(pattern.length() - 1) == '~') {
+        rule.pattern = pattern.substr(1, pattern.length() - 2);
+        rule.is_regex = true;
+    } else {
+        rule.pattern = pattern;
+        rule.is_regex = false;
+    }
+    rewrite_rules->emplace_back(rule);
+}
+
 void Server::add_static_handler_location(const std::string &location) {
     if (locations == nullptr) {
         locations = std::make_shared<std::unordered_set<std::string>>();
@@ -454,12 +537,12 @@ void Server::add_static_handler_index_files(const std::string &file) {
     }
 }
 
-bool Server::select_static_handler(http_server::Request *request, Connection *conn) {
+bool Server::select_static_handler(const http_server::Request *request, const Connection *conn) {
     const char *url = request->buffer_->str + request->url_offset_;
     size_t url_length = request->url_length_;
 
     http_server::StaticHandler handler(this, url, url_length);
-    if (!handler.hit()) {
+    if (!handler.try_serve()) {
         return false;
     }
 
@@ -510,7 +593,7 @@ bool Server::select_static_handler(http_server::Request *request, Connection *co
      * if http_index_files is enabled, need to search the index file first.
      * if the index file is found, set filename to index filename.
      */
-    if (!handler.hit_index_file()) {
+    if (!handler.try_serve_index_file()) {
         return false;
     }
 
@@ -590,7 +673,7 @@ bool Server::select_static_handler(http_server::Request *request, Connection *co
     if (SW_HTTP_HEAD != request->method) {
         if (!tasks.empty()) {
             size_t task_size = sizeof(network::SendfileTask) + strlen(handler.get_filename()) + 1;
-            auto task = static_cast<network::SendfileTask *>(sw_malloc(task_size));
+            auto task = static_cast<network::SendfileTask *>(::operator new(task_size));
             strcpy(task->filename, handler.get_filename());
             if (tasks.size() > 1) {
                 for (const auto &i : tasks) {
@@ -619,7 +702,7 @@ bool Server::select_static_handler(http_server::Request *request, Connection *co
                 response.data = reinterpret_cast<char *>(task);
                 send_to_connection(&response);
             }
-            sw_free(task);
+            ::operator delete(task);
         }
     }
 
@@ -632,5 +715,43 @@ bool Server::select_static_handler(http_server::Request *request, Connection *co
     }
 
     return true;
+}
+
+bool Server::apply_rewrite_rules(http_server::StaticHandler *handler) {
+    if (!rewrite_rules || rewrite_rules->empty()) {
+        return false;
+    }
+
+    bool rewritten = false;
+    auto current_url = handler->get_request_url();
+
+    for (const auto &rule : *rewrite_rules) {
+        if (rule.is_regex) {
+            try {
+                std::regex pattern(rule.pattern);
+                std::string rewritten_url;
+
+                if (std::regex_search(current_url, pattern)) {
+                    rewritten_url = std::regex_replace(current_url, pattern, rule.replacement);
+                    if (rewritten_url != current_url) {
+                        handler->set_request_url(rewritten_url);
+                        rewritten = true;
+                        break;
+                    }
+                }
+            } catch (const std::regex_error &e) {
+                continue;
+            }
+        } else {
+            if (starts_with(current_url, rule.pattern)) {
+                std::string rewritten_url = rule.replacement + current_url.substr(rule.pattern.length());
+                handler->set_request_url(rewritten_url);
+                rewritten = true;
+                break;
+            }
+        }
+    }
+
+    return rewritten;
 }
 }  // namespace swoole

@@ -15,14 +15,14 @@
 */
 
 #include "swoole_coroutine_system.h"
-#include "swoole_coroutine_socket.h"
 #include "swoole_lru_cache.h"
 #include "swoole_signal.h"
-
-#ifdef SW_USE_IOURING
+#ifndef _WIN32
 #include "swoole_iouring.h"
-using swoole::Iouring;
+#else
+#include "swoole_iocp.h"
 #endif
+#include "swoole_socket_impl.h"
 
 namespace swoole {
 namespace coroutine {
@@ -69,6 +69,9 @@ float System::get_dns_cache_hit_ratio() {
 }
 
 int System::sleep(double sec) {
+#if SW_USE_IOURING
+    return Iouring::sleep(sec);
+#endif
     Coroutine *co = Coroutine::get_current_safe();
     if (sec < SW_TIMER_MIN_SEC) {
         sec = SW_TIMER_MIN_SEC;
@@ -178,7 +181,7 @@ std::string System::gethostbyname(const std::string &hostname, int domain, doubl
     auto result_list = dns_lookup_impl_with_cares(hostname.c_str(), domain, timeout);
     if (!result_list.empty()) {
         if (SwooleG.dns_lookup_random) {
-            result = result_list[rand() % result_list.size()];
+            result = result_list[swoole_rand() % result_list.size()];
         } else {
             result = result_list[0];
         }
@@ -219,6 +222,7 @@ std::vector<std::string> System::getaddrinfo(
     return retval;
 }
 
+#ifndef _WIN32
 struct SignalListener {
     Coroutine *co;
     int signo;
@@ -298,28 +302,26 @@ int System::wait_signal(const std::vector<int> &signals, double timeout) {
 
     return retval ? listener.signo : -1;
 }
+#endif
 
 struct CoroPollTask {
-    std::unordered_map<int, coroutine::PollSocket> *fds;
+    std::unordered_map<swSocketFd, PollSocket> *fds = nullptr;
     Coroutine *co = nullptr;
     TimerNode *timer = nullptr;
     bool success = false;
     bool wait = true;
 };
 
-static inline void socket_poll_clean(CoroPollTask *task) {
-    for (auto i = task->fds->begin(); i != task->fds->end(); i++) {
-        network::Socket *socket = i->second.socket;
+static inline void socket_poll_clean(const CoroPollTask *task) {
+    for (auto &fd : *task->fds) {
+        network::Socket *socket = fd.second.socket;
         if (!socket) {
             continue;
         }
-        int retval = swoole_event_del(i->second.socket);
-        /**
-         * Temporary socket, fd marked -1, skip close
-         */
-        socket->fd = -1;
+        int retval = swoole_event_del(fd.second.socket);
+        socket->move_fd();
         socket->free();
-        i->second.socket = nullptr;
+        fd.second.socket = nullptr;
         if (retval < 0) {
             continue;
         }
@@ -327,7 +329,7 @@ static inline void socket_poll_clean(CoroPollTask *task) {
 }
 
 static void socket_poll_timeout(Timer *timer, TimerNode *tnode) {
-    CoroPollTask *task = (CoroPollTask *) tnode->data;
+    auto *task = static_cast<CoroPollTask *>(tnode->data);
     task->timer = nullptr;
     task->success = false;
     task->wait = false;
@@ -336,12 +338,12 @@ static void socket_poll_timeout(Timer *timer, TimerNode *tnode) {
 }
 
 static void socket_poll_completed(void *data) {
-    CoroPollTask *task = (CoroPollTask *) data;
+    auto *task = static_cast<CoroPollTask *>(data);
     socket_poll_clean(task);
     task->co->resume();
 }
 
-static inline void socket_poll_trigger_event(Reactor *reactor, CoroPollTask *task, int fd, EventType event) {
+static inline void socket_poll_trigger_event(Reactor *reactor, CoroPollTask *task, swSocketFd fd, EventType event) {
     auto i = task->fds->find(fd);
     if (event == SW_EVENT_ERROR && !(i->second.events & SW_EVENT_ERROR)) {
         if (i->second.events & SW_EVENT_READ) {
@@ -379,24 +381,24 @@ static int socket_poll_error_callback(Reactor *reactor, Event *event) {
     return SW_OK;
 }
 
-bool System::socket_poll(std::unordered_map<int, PollSocket> &fds, double timeout) {
+bool System::socket_poll(std::unordered_map<swSocketFd, PollSocket> &fds, double timeout) {
     if (timeout == 0) {
-        struct pollfd *event_list = (struct pollfd *) sw_calloc(fds.size(), sizeof(struct pollfd));
+        auto *event_list = static_cast<struct pollfd *>(sw_calloc(fds.size(), sizeof(struct pollfd)));
         if (!event_list) {
             swoole_warning("calloc() failed");
             return false;
         }
         int n = 0;
-        for (auto i = fds.begin(); i != fds.end(); i++, n++) {
+        for (auto i = fds.begin(); i != fds.end(); ++i, n++) {
             event_list[n].fd = i->first;
             event_list[n].events = translate_events_to_poll(i->second.events);
             event_list[n].revents = 0;
         }
         int retval = ::poll(event_list, n, 0);
         if (retval > 0) {
-            int n = 0;
-            for (auto i = fds.begin(); i != fds.end(); i++, n++) {
-                i->second.revents = translate_events_from_poll(event_list[n].revents);
+            int _n = 0;
+            for (auto i = fds.begin(); i != fds.end(); ++i, _n++) {
+                i->second.revents = translate_events_from_poll(event_list[_n].revents);
             }
         }
         sw_free(event_list);
@@ -408,13 +410,17 @@ bool System::socket_poll(std::unordered_map<int, PollSocket> &fds, double timeou
     task.fds = &fds;
     task.co = Coroutine::get_current_safe();
 
-    for (auto i = fds.begin(); i != fds.end(); i++) {
-        i->second.socket = swoole::make_socket(i->first, SW_FD_CO_POLL);
-        if (swoole_event_add(i->second.socket, i->second.events) < 0) {
-            i->second.socket->free();
+    for (auto &fd : fds) {
+        fd.second.socket = make_socket(fd.first, SW_FD_CO_POLL);
+        if (swoole_event_add(fd.second.socket, fd.second.events) < 0) {
+            // socket_poll() is not the owner of the socket,
+            // so the socket should not be closed upon failure or successful return;
+            // it is necessary to release control over the fd.
+            fd.second.socket->move_fd();
+            fd.second.socket->free();
             continue;
         }
-        i->second.socket->object = &task;
+        fd.second.socket->object = &task;
         tasked_num++;
     }
 
@@ -454,7 +460,7 @@ struct EventWaiter {
 
         swoole_event_del(socket);
     _done:
-        socket->fd = -1; /* skip close */
+        socket->fd = SW_BAD_SOCKET; /* skip close */
         socket->free();
     }
 };
@@ -529,6 +535,28 @@ int System::wait_event(int fd, int events, double timeout) {
     return revents;
 }
 
+pid_t System::waitpid_safe(pid_t _pid, int *_stat_loc, int _options) {
+    if (sw_unlikely(SwooleTG.reactor == nullptr || !Coroutine::get_current() || (_options & WNOHANG))) {
+        return ::sw_waitpid(_pid, _stat_loc, _options);
+    }
+
+#if SW_USE_IOURING
+    auto rs = Iouring::waitpid(_pid, _stat_loc, _options, -1);
+    if (rs < 0) {
+        swoole_set_last_error(errno);
+    }
+    return rs;
+#endif
+
+    pid_t retval = -1;
+    wait_for([_pid, &retval, _stat_loc]() -> bool {
+        retval = ::sw_waitpid(_pid, _stat_loc, WNOHANG);
+        return retval != 0;
+    });
+
+    return retval;
+}
+
 bool System::exec(const char *command, bool get_error_stream, std::shared_ptr<String> buffer, int *status) {
     Coroutine::get_current_safe();
 
@@ -539,15 +567,19 @@ bool System::exec(const char *command, bool get_error_stream, std::shared_ptr<St
         return false;
     }
 
-    Socket socket(fd, SW_SOCK_UNIX_STREAM);
-    while (1) {
+    SocketImpl socket(fd,
+#ifndef _WIN32
+        SW_SOCK_UNIX_STREAM
+#else
+        SW_SOCK_TCP
+#endif
+    );
+    while (true) {
         ssize_t retval = socket.read(buffer->str + buffer->length, buffer->size - buffer->length);
         if (retval > 0) {
             buffer->length += retval;
             if (buffer->length == buffer->size) {
-                if (!buffer->extend()) {
-                    break;
-                }
+                buffer->extend();
             }
         } else {
             break;
@@ -555,7 +587,7 @@ bool System::exec(const char *command, bool get_error_stream, std::shared_ptr<St
     }
     socket.close();
 
-    return System::waitpid_safe(pid, status, 0) == pid;
+    return waitpid_safe(pid, status, 0) == pid;
 }
 
 void System::init_reactor(Reactor *reactor) {
@@ -611,22 +643,22 @@ bool async(async::Handler handler, AsyncEvent &event, double timeout) {
 
 struct AsyncLambdaTask {
     Coroutine *co;
-    std::function<void(void)> fn;
+    std::function<void()> fn;
 };
 
 static void async_lambda_handler(AsyncEvent *event) {
-    AsyncLambdaTask *task = reinterpret_cast<AsyncLambdaTask *>(event->object);
+    auto *task = static_cast<AsyncLambdaTask *>(event->object);
     task->fn();
     event->error = errno;
     event->retval = 0;
 }
 
 static void async_lambda_callback(AsyncEvent *event) {
-    AsyncLambdaTask *task = reinterpret_cast<AsyncLambdaTask *>(event->object);
+    auto *task = static_cast<AsyncLambdaTask *>(event->object);
     task->co->resume();
 }
 
-bool async(const std::function<void(void)> &fn) {
+bool async(const std::function<void()> &fn) {
     AsyncEvent event{};
     AsyncLambdaTask task{Coroutine::get_current_safe(), fn};
 
@@ -645,7 +677,7 @@ bool async(const std::function<void(void)> &fn) {
 }
 
 bool wait_for(const std::function<bool(void)> &fn) {
-    double second = 0.001;
+    double second = SW_FILE_LOCK_DEFAULT_SECOND;
     while (true) {
         if (fn()) {
             break;
@@ -653,7 +685,10 @@ bool wait_for(const std::function<bool(void)> &fn) {
         if (System::sleep(second) != SW_OK) {
             return false;
         }
-        second *= 2;
+        // Limit the maximum waiting time to 0.1 second; otherwise, this exponential time waiting
+        // will make it increasingly difficult to acquire the lock.
+        second = (second >= SW_FILE_LOCK_MAX_SECOND) ? SW_FILE_LOCK_DEFAULT_SECOND
+                                                     : SW_MIN(second * 2, SW_FILE_LOCK_MAX_SECOND);
     }
     return true;
 }

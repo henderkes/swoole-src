@@ -152,6 +152,8 @@ ReturnCode unpack_setting_data(const char *buf,
                                const std::function<ReturnCode(uint16_t, uint32_t)> &cb);
 ssize_t get_frame_length(const Protocol *protocol, network::Socket *conn, PacketLength *pl);
 int send_setting_frame(Protocol *protocol, network::Socket *conn);
+bool parse_content_length(const char *value, size_t length, uint64_t max_body_size, uint64_t *out);
+bool parse_status_code(const char *value, size_t length, uint16_t *out);
 const char *get_type(int type);
 int get_type_color(int type);
 
@@ -164,27 +166,30 @@ static sw_inline void init_settings(Settings *settings) {
     settings->max_header_list_size = get_default_setting(SW_HTTP2_SETTINGS_MAX_HEADER_LIST_SIZE);
 }
 
-static inline const std::string get_flag_string(int __flags) {
+static inline std::string get_flag_string(int _flags) {
     std::string str;
-    if (__flags & SW_HTTP2_FLAG_ACK) {
+    if (_flags & SW_HTTP2_FLAG_ACK) {
         str.append("ACK|");
     }
-    if (__flags & SW_HTTP2_FLAG_END_STREAM) {
+    if (_flags & SW_HTTP2_FLAG_END_STREAM) {
         str.append("END_STREAM|");
     }
-    if (__flags & SW_HTTP2_FLAG_END_HEADERS) {
+    if (_flags & SW_HTTP2_FLAG_END_HEADERS) {
         str.append("END_HEADERS|");
     }
-    if (__flags & SW_HTTP2_FLAG_PADDED) {
+    if (_flags & SW_HTTP2_FLAG_PADDED) {
         str.append("PADDED|");
     }
-    if (__flags & SW_HTTP2_FLAG_PRIORITY) {
+    if (_flags & SW_HTTP2_FLAG_PRIORITY) {
         str.append("PRIORITY|");
+    }
+    if (str.empty()) {
+        return {"none"};
     }
     if (str.back() == '|') {
         return str.substr(0, str.length() - 1);
     } else {
-        return "none";
+        return {"none"};
     }
 }
 
@@ -205,7 +210,8 @@ static sw_inline void set_frame_header(char *buffer, uint8_t type, uint32_t leng
     buffer[2] = length;
     buffer[3] = type;
     buffer[4] = flags;
-    *(uint32_t *) (buffer + 5) = htonl(stream_id);
+    uint32_t net_stream_id = htonl(stream_id);
+    memcpy(buffer + 5, &net_stream_id, sizeof(net_stream_id));
 }
 
 }  // namespace http2

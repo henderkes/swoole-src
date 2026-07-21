@@ -15,6 +15,7 @@
 */
 
 #include "php_swoole_http_server.h"
+#include "php_swoole_websocket.h"
 #include "swoole_util.h"
 
 BEGIN_EXTERN_C()
@@ -25,7 +26,8 @@ using swoole::Connection;
 using swoole::Server;
 using swoole::String;
 using swoole::substr_len;
-using swoole::coroutine::Socket;
+using swoole::WebSocketSettings;
+using swoole::websocket::FrameObject;
 
 using HttpResponse = swoole::http::Response;
 using HttpContext = swoole::http::Context;
@@ -37,9 +39,14 @@ namespace HttpServer = swoole::http_server;
 zend_class_entry *swoole_http_response_ce;
 static zend_object_handlers swoole_http_response_handlers;
 
-static inline void http_header_key_format(char *key, int length) {
-    int i, state = 0;
-    for (i = 0; i < length; i++) {
+static SW_THREAD_LOCAL struct {
+    time_t time;
+    zend_string *date = nullptr;
+} date_cache{};
+
+static inline void http_response_header_key_format(char *key, int length) {
+    int state = 0;
+    for (int i = 0; i < length; i++) {
         if (state == 0) {
             if (key[i] >= 97 && key[i] <= 122) {
                 key[i] -= 32;
@@ -56,8 +63,8 @@ static inline void http_header_key_format(char *key, int length) {
 }
 
 String *HttpContext::get_write_buffer() {
-    if (co_socket) {
-        return ((Socket *) private_data)->get_write_buffer();
+    if (is_co_socket()) {
+        return get_co_socket()->get_write_buffer();
     } else {
         if (!write_buffer) {
             write_buffer = new String(SW_BUFFER_SIZE_STD, sw_php_allocator());
@@ -71,20 +78,29 @@ struct HttpResponseObject {
     zend_object std;
 };
 
-static sw_inline HttpResponseObject *php_swoole_http_response_fetch_object(zend_object *obj) {
-    return (HttpResponseObject *) ((char *) obj - swoole_http_response_handlers.offset);
+static HttpResponseObject *http_response_fetch_object(zend_object *obj) {
+    return reinterpret_cast<HttpResponseObject *>(reinterpret_cast<char *>(obj) - swoole_http_response_handlers.offset);
 }
 
-HttpContext *php_swoole_http_response_get_context(zval *zobject) {
-    return php_swoole_http_response_fetch_object(Z_OBJ_P(zobject))->ctx;
+HttpContext *php_swoole_http_response_get_context(const zval *zobject) {
+    return http_response_fetch_object(Z_OBJ_P(zobject))->ctx;
 }
 
-void php_swoole_http_response_set_context(zval *zobject, HttpContext *ctx) {
-    php_swoole_http_response_fetch_object(Z_OBJ_P(zobject))->ctx = ctx;
+void php_swoole_http_response_set_context(const zval *zobject, HttpContext *ctx) {
+    http_response_fetch_object(Z_OBJ_P(zobject))->ctx = ctx;
 }
 
-static void php_swoole_http_response_free_object(zend_object *object) {
-    HttpResponseObject *response = php_swoole_http_response_fetch_object(object);
+static HttpContext *http_response_get_and_check_context(const zval *zobject) {
+    auto *ctx = php_swoole_http_response_get_context(zobject);
+    if (!ctx || (ctx->end_ || ctx->detached)) {
+        swoole_set_last_error(SW_ERROR_HTTP_CONTEXT_UNAVAILABLE);
+        return nullptr;
+    }
+    return ctx;
+}
+
+static void http_response_free_object(zend_object *object) {
+    HttpResponseObject *response = http_response_fetch_object(object);
     HttpContext *ctx = response->ctx;
     zval ztmp; /* bool, not required to release it */
 
@@ -96,14 +112,8 @@ static void php_swoole_http_response_free_object(zend_object *object) {
             if (ctx->response.status == 0) {
                 ctx->response.status = SW_HTTP_INTERNAL_SERVER_ERROR;
             }
-            if (ctx->http2) {
-                if (ctx->stream) {
-                    ctx->http2_end(nullptr, &ztmp);
-                }
-            } else {
-                if (ctx->is_available()) {
-                    ctx->end(nullptr, &ztmp);
-                }
+            if (ctx->is_available()) {
+                ctx->end(nullptr, &ztmp);
             }
         }
         ctx->response.zobject = nullptr;
@@ -113,8 +123,8 @@ static void php_swoole_http_response_free_object(zend_object *object) {
     zend_object_std_dtor(&response->std);
 }
 
-static zend_object *php_swoole_http_response_create_object(zend_class_entry *ce) {
-    HttpResponseObject *response = (HttpResponseObject *) zend_object_alloc(sizeof(HttpResponseObject), ce);
+static zend_object *http_response_create_object(zend_class_entry *ce) {
+    auto *response = static_cast<HttpResponseObject *>(zend_object_alloc(sizeof(HttpResponseObject), ce));
     zend_object_std_init(&response->std, ce);
     object_properties_init(&response->std, ce);
     response->std.handlers = &swoole_http_response_handlers;
@@ -144,6 +154,7 @@ static PHP_METHOD(swoole_http_response, trailer);
 static PHP_METHOD(swoole_http_response, ping);
 static PHP_METHOD(swoole_http_response, goaway);
 static PHP_METHOD(swoole_http_response, status);
+static PHP_METHOD(swoole_http_response, disconnect);
 SW_EXTERN_C_END
 
 // clang-format off
@@ -175,6 +186,7 @@ const zend_function_entry swoole_http_response_methods[] =
     PHP_ME(swoole_http_response, push,       arginfo_class_Swoole_Http_Response_push,       ZEND_ACC_PUBLIC)
     PHP_ME(swoole_http_response, recv,       arginfo_class_Swoole_Http_Response_recv,       ZEND_ACC_PUBLIC)
     PHP_ME(swoole_http_response, close,      arginfo_class_Swoole_Http_Response_close,      ZEND_ACC_PUBLIC)
+    PHP_ME(swoole_http_response, disconnect, arginfo_class_Swoole_Http_Response_disconnect, ZEND_ACC_PUBLIC)
     PHP_FE_END
 };
 // clang-format on
@@ -184,11 +196,8 @@ void php_swoole_http_response_minit(int module_number) {
     SW_SET_CLASS_NOT_SERIALIZABLE(swoole_http_response);
     SW_SET_CLASS_CLONEABLE(swoole_http_response, sw_zend_class_clone_deny);
     SW_SET_CLASS_UNSET_PROPERTY_HANDLER(swoole_http_response, sw_zend_class_unset_property_deny);
-    SW_SET_CLASS_CUSTOM_OBJECT(swoole_http_response,
-                               php_swoole_http_response_create_object,
-                               php_swoole_http_response_free_object,
-                               HttpResponseObject,
-                               std);
+    SW_SET_CLASS_CUSTOM_OBJECT(
+        swoole_http_response, http_response_create_object, http_response_free_object, HttpResponseObject, std);
 
     zend_declare_property_long(swoole_http_response_ce, ZEND_STRL("fd"), 0, ZEND_ACC_PUBLIC);
     zend_declare_property_null(swoole_http_response_ce, ZEND_STRL("socket"), ZEND_ACC_PUBLIC);
@@ -197,14 +206,21 @@ void php_swoole_http_response_minit(int module_number) {
     zend_declare_property_null(swoole_http_response_ce, ZEND_STRL("trailer"), ZEND_ACC_PUBLIC);
 }
 
+void php_swoole_http_response_rshutdown() {
+    if (date_cache.date) {
+        zend_string_release(date_cache.date);
+        date_cache = {};
+    }
+}
+
 static PHP_METHOD(swoole_http_response, write) {
-    zval *zdata;
+    zend_string *sdata;
 
     ZEND_PARSE_PARAMETERS_START(1, 1)
-    Z_PARAM_ZVAL(zdata)
+    Z_PARAM_STR(sdata)
     ZEND_PARSE_PARAMETERS_END_EX(RETURN_FALSE);
 
-    HttpContext *ctx = php_swoole_http_response_get_and_check_context(ZEND_THIS);
+    HttpContext *ctx = http_response_get_and_check_context(ZEND_THIS);
     if (UNEXPECTED(!ctx)) {
         RETURN_FALSE;
     }
@@ -219,14 +235,10 @@ static PHP_METHOD(swoole_http_response, write) {
     ctx->accept_compression = 0;
 #endif
 
-    if (ctx->http2) {
-        ctx->http2_write(zdata, return_value);
-    } else {
-        ctx->write(zdata, return_value);
-    }
+    ctx->write(sdata, return_value);
 }
 
-static int parse_header_name(const char *key, size_t keylen) {
+static int http_response_parse_header_name(const char *key, size_t keylen) {
     if (SW_STRCASEEQ(key, keylen, "Server")) {
         return HTTP_HEADER_SERVER;
     } else if (SW_STRCASEEQ(key, keylen, "Connection")) {
@@ -245,27 +257,26 @@ static int parse_header_name(const char *key, size_t keylen) {
     return 0;
 }
 
-static void http_set_date_header(String *response) {
-    static SW_THREAD_LOCAL struct {
-        time_t time;
-        zend_string *date = nullptr;
-    } cache{};
-
+zend_string *php_swoole_http_get_date() {
     time_t now = time(nullptr);
-    if (now != cache.time) {
-        if (cache.date) {
-            zend_string_release(cache.date);
+    if (now != date_cache.time) {
+        if (date_cache.date) {
+            zend_string_release(date_cache.date);
         }
-
-        cache.time = now;
-        cache.date = php_format_date((char *) ZEND_STRL(SW_HTTP_DATE_FORMAT), now, 0);
+        date_cache.time = now;
+        date_cache.date = php_format_date((char *) ZEND_STRL(SW_HTTP_DATE_FORMAT), now, 0);
     }
+    return date_cache.date;
+}
+
+static void http_response_set_date_header(String *response) {
+    auto date_str = php_swoole_http_get_date();
     response->append(ZEND_STRL("Date: "));
-    response->append(ZSTR_VAL(cache.date), ZSTR_LEN(cache.date));
+    response->append(ZSTR_VAL(date_str), ZSTR_LEN(date_str));
     response->append(ZEND_STRL("\r\n"));
 }
 
-static void add_custom_header(String *http_buffer, const char *key, size_t l_key, zval *value) {
+static void http_response_add_custom_header(String *http_buffer, const char *key, size_t l_key, zval *value) {
     if (ZVAL_IS_NULL(value)) {
         return;
     }
@@ -317,14 +328,14 @@ void HttpContext::build_header(String *http_buffer, const char *body, size_t len
             }
             zend::String key(string_key, false);
 
-            int key_header = parse_header_name(ZSTR_VAL(string_key), ZSTR_LEN(string_key));
+            int key_header = http_response_parse_header_name(ZSTR_VAL(string_key), ZSTR_LEN(string_key));
 
             if (key_header > 0) {
 #ifdef SW_HAVE_COMPRESSION
                 if (key_header == HTTP_HEADER_CONTENT_TYPE && accept_compression && compression_types) {
                     content_type = zval_get_string(zvalue);
                 }
-                if (key_header == HTTP_HEADER_CONTENT_ENCODING && ZVAL_IS_STRING(zvalue) && Z_STRLEN_P(zvalue) == 0) {
+                if (key_header == HTTP_HEADER_CONTENT_ENCODING && ZVAL_IS_STRING(zvalue)) {
                     accept_compression = 0;
                 }
                 // https://github.com/swoole/swoole-src/issues/4857
@@ -353,11 +364,11 @@ void HttpContext::build_header(String *http_buffer, const char *body, size_t len
             if (ZVAL_IS_ARRAY(zvalue)) {
                 zval *zvalue_2;
                 SW_HASHTABLE_FOREACH_START(Z_ARRVAL_P(zvalue), zvalue_2) {
-                    add_custom_header(http_buffer, ZSTR_VAL(string_key), ZSTR_LEN(string_key), zvalue_2);
+                    http_response_add_custom_header(http_buffer, ZSTR_VAL(string_key), ZSTR_LEN(string_key), zvalue_2);
                 }
                 SW_HASHTABLE_FOREACH_END();
             } else {
-                add_custom_header(http_buffer, ZSTR_VAL(string_key), ZSTR_LEN(string_key), zvalue);
+                http_response_add_custom_header(http_buffer, ZSTR_VAL(string_key), ZSTR_LEN(string_key), zvalue);
             }
         }
         ZEND_HASH_FOREACH_END();
@@ -395,7 +406,7 @@ void HttpContext::build_header(String *http_buffer, const char *body, size_t len
     }
 
     if (!(header_flags & HTTP_HEADER_DATE)) {
-        http_set_date_header(http_buffer);
+        http_response_set_date_header(http_buffer);
     }
 
     // websocket protocol (subsequent header info is unnecessary)
@@ -445,10 +456,9 @@ void HttpContext::build_header(String *http_buffer, const char *body, size_t len
     send_header_ = 1;
 }
 
-ssize_t HttpContext::build_trailer(String *http_buffer) {
+ssize_t HttpContext::build_trailer(String *http_buffer) const {
     char *buf = sw_tg_buffer()->str;
     size_t l_buf = sw_tg_buffer()->size;
-    int n;
     ssize_t ret = 0;
 
     zval *ztrailer =
@@ -468,7 +478,7 @@ ssize_t HttpContext::build_trailer(String *http_buffer) {
 
             if (!ZVAL_IS_NULL(zvalue)) {
                 zend::String str_value(zvalue);
-                n = sw_snprintf(
+                size_t n = sw_snprintf(
                     buf, l_buf, "%.*s: %.*s\r\n", (int) keylen, key, (int) str_value.len(), str_value.val());
                 http_buffer->append(buf, n);
                 ret += n;
@@ -512,7 +522,7 @@ bool HttpContext::compress(const char *data, size_t length) {
         return false;
     }
 
-    if (0) {
+    if (false) {
         return false;
     }
 #ifdef SW_HAVE_ZLIB
@@ -537,9 +547,9 @@ bool HttpContext::compress(const char *data, size_t length) {
         zlib_buffer = std::make_shared<String>(memory_size);
 
         size_t input_size = length;
-        const uint8_t *input_buffer = (const uint8_t *) data;
+        const auto *input_buffer = reinterpret_cast<const uint8_t *>(data);
         size_t encoded_size = zlib_buffer->size;
-        uint8_t *encoded_buffer = (uint8_t *) zlib_buffer->str;
+        auto *encoded_buffer = reinterpret_cast<uint8_t *>(zlib_buffer->str);
 
         if (BROTLI_TRUE != BrotliEncoderCompress(compression_level,
                                                  BROTLI_DEFAULT_WINDOW,
@@ -598,12 +608,12 @@ bool HttpContext::compress(const char *data, size_t length) {
     zlib_buffer = std::make_shared<String>(memory_size);
 
     z_stream zstream = {};
-    int status;
 
     zstream.zalloc = php_zlib_alloc;
     zstream.zfree = php_zlib_free;
 
-    status = deflateInit2(&zstream, compression_level, Z_DEFLATED, encoding, MAX_MEM_LEVEL, Z_DEFAULT_STRATEGY);
+    int status =
+        deflateInit2(&zstream, compression_level, Z_DEFLATED, encoding, SW_ZLIB_DEF_MEM_LEVEL, Z_DEFAULT_STRATEGY);
     if (status != Z_OK) {
         swoole_warning("deflateInit2() failed, Error: [%d]", status);
         return false;
@@ -630,7 +640,7 @@ bool HttpContext::compress(const char *data, size_t length) {
 #endif
 
 static PHP_METHOD(swoole_http_response, initHeader) {
-    HttpContext *ctx = php_swoole_http_response_get_and_check_context(ZEND_THIS);
+    HttpContext *ctx = http_response_get_and_check_context(ZEND_THIS);
     if (UNEXPECTED(!ctx)) {
         RETURN_FALSE;
     }
@@ -653,16 +663,16 @@ static PHP_METHOD(swoole_http_response, isWritable) {
 }
 
 static PHP_METHOD(swoole_http_response, end) {
-    HttpContext *ctx = php_swoole_http_response_get_and_check_context(ZEND_THIS);
+    HttpContext *ctx = http_response_get_and_check_context(ZEND_THIS);
     if (UNEXPECTED(!ctx)) {
         RETURN_FALSE;
     }
 
-    zval *zdata = nullptr;
+    zend_string *sdata = nullptr;
 
     ZEND_PARSE_PARAMETERS_START(0, 1)
     Z_PARAM_OPTIONAL
-    Z_PARAM_ZVAL_EX(zdata, 1, 0)
+    Z_PARAM_STR_OR_NULL(sdata)
     ZEND_PARSE_PARAMETERS_END_EX(RETURN_FALSE);
 
     if (ctx->onAfterResponse) {
@@ -673,11 +683,7 @@ static PHP_METHOD(swoole_http_response, end) {
         swoole_call_hook((enum swGlobalHookType) PHP_SWOOLE_HOOK_AFTER_RESPONSE, ctx);
     }
 
-    if (ctx->http2) {
-        ctx->http2_end(zdata, return_value);
-    } else {
-        ctx->end(zdata, return_value);
-    }
+    ctx->end(sdata, return_value);
 }
 
 void HttpContext::send_trailer(zval *return_value) {
@@ -694,11 +700,16 @@ void HttpContext::send_trailer(zval *return_value) {
     }
 }
 
-bool HttpContext::send_file(const char *file, uint32_t l_file, off_t offset, size_t length) {
+bool HttpContext::send_file(zend_string *file, off_t offset, size_t length) {
+    if (http2) {
+        return swoole_http2_server_send_file(this, file, offset, length);
+    }
+
     zval *zheader =
         sw_zend_read_and_convert_property_array(swoole_http_response_ce, response.zobject, ZEND_STRL("header"), 0);
     if (!zend_hash_str_exists(Z_ARRVAL_P(zheader), ZEND_STRL("Content-Type"))) {
-        add_assoc_string(zheader, "Content-Type", (char *) swoole::mime_type::get(file).c_str());
+        auto mime_type = swoole::mime_type::get({file->val, file->len});
+        add_assoc_stringl(zheader, "Content-Type", mime_type.c_str(), mime_type.length());
     }
 
     if (!send_header_) {
@@ -716,7 +727,7 @@ bool HttpContext::send_file(const char *file, uint32_t l_file, off_t offset, siz
         }
     }
 
-    if (length > 0 && !sendfile(this, file, l_file, offset, length)) {
+    if (length > 0 && !sendfile(this, file, offset, length)) {
         close(this);
         return false;
     }
@@ -729,9 +740,12 @@ bool HttpContext::send_file(const char *file, uint32_t l_file, off_t offset, siz
     return true;
 }
 
-void HttpContext::write(zval *zdata, zval *return_value) {
-    String *http_buffer = get_write_buffer();
+void HttpContext::write(zend_string *sdata, zval *return_value) {
+    if (http2) {
+        RETURN_BOOL(swoole_http2_server_write(this, sdata));
+    }
 
+    String *http_buffer = get_write_buffer();
     if (!send_header_) {
         send_chunked = 1;
         http_buffer->clear();
@@ -743,8 +757,8 @@ void HttpContext::write(zval *zdata, zval *return_value) {
         }
     }
 
-    char *data = nullptr;
-    size_t length = php_swoole_get_send_data(zdata, &data);
+    auto data = ZSTR_VAL(sdata);
+    size_t length = ZSTR_LEN(sdata);
 
     if (length == 0) {
         php_swoole_error_ex(E_WARNING, SW_ERROR_NO_PAYLOAD, "the data sent must not be empty");
@@ -764,11 +778,15 @@ void HttpContext::write(zval *zdata, zval *return_value) {
     RETURN_BOOL(send(this, http_buffer->str, http_buffer->length));
 }
 
-void HttpContext::end(zval *zdata, zval *return_value) {
+void HttpContext::end(zend_string *sdata, zval *return_value) {
+    if (http2) {
+        RETURN_BOOL(swoole_http2_server_end(this, sdata));
+    }
+
     if (send_chunked) {
-        if (zdata && Z_STRLEN_P(zdata) > 0) {
+        if (sdata && ZSTR_LEN(sdata) > 0) {
             zval retval;
-            write(zdata, &retval);
+            write(sdata, &retval);
             if (ZVAL_IS_FALSE(&retval)) {
                 RETURN_FALSE;
             }
@@ -786,36 +804,43 @@ void HttpContext::end(zval *zdata, zval *return_value) {
         }
         send_chunked = 0;
     } else {
-        char *data = nullptr;
-        size_t length = zdata ? php_swoole_get_send_data(zdata, &data) : 0;
+        const char *data = sdata ? ZSTR_VAL(sdata) : nullptr;
+        size_t length = sdata ? ZSTR_LEN(sdata) : 0;
 
         String *http_buffer = get_write_buffer();
         http_buffer->clear();
 
 #ifdef SW_HAVE_ZLIB
         if (upgrade) {
+#ifndef _WIN32
             Server *serv = nullptr;
             Connection *conn = nullptr;
-            if (!co_socket) {
-                serv = (Server *) private_data;
+            if (!is_co_socket()) {
+                serv = get_async_server();
                 conn = serv->get_connection_verify(fd);
             }
-            bool enable_websocket_compression = co_socket ? websocket_compression : serv->websocket_compression;
+            bool enable_websocket_compression =
+                is_co_socket() ? websocket_settings.compression : serv->websocket_compression;
+#else
+            bool enable_websocket_compression = websocket_settings.compression;
+#endif
             bool accept_websocket_compression = false;
             zval *pData;
             if (enable_websocket_compression && request.zobject &&
-                (pData = zend_hash_str_find(Z_ARRVAL_P(request.zheader), ZEND_STRL("sec-websocket-extensions"))) &&
+                ((pData = zend_hash_str_find(Z_ARRVAL_P(request.zheader), ZEND_STRL("sec-websocket-extensions")))) &&
                 Z_TYPE_P(pData) == IS_STRING) {
-                std::string value(Z_STRVAL_P(pData), Z_STRLEN_P(pData));
+                const std::string value(Z_STRVAL_P(pData), Z_STRLEN_P(pData));
                 if (value.substr(0, value.find_first_of(';')) == "permessage-deflate") {
                     accept_websocket_compression = true;
                     set_header(ZEND_STRL("Sec-Websocket-Extensions"), ZEND_STRL(SW_WEBSOCKET_EXTENSION_DEFLATE), false);
                 }
             }
             websocket_compression = accept_websocket_compression;
+#ifndef _WIN32
             if (conn) {
                 conn->websocket_compression = accept_websocket_compression;
             }
+#endif
         }
 #endif
 
@@ -841,10 +866,7 @@ void HttpContext::end(zval *zdata, zval *return_value) {
                 }
                 goto _skip_copy;
             } else {
-                if (http_buffer->append(data, length) < 0) {
-                    send_header_ = 0;
-                    RETURN_FALSE;
-                }
+                http_buffer->append(data, length);
             }
         }
 
@@ -856,20 +878,22 @@ void HttpContext::end(zval *zdata, zval *return_value) {
     }
 
 _skip_copy:
-    if (upgrade && !co_socket) {
-        Server *serv = (Server *) private_data;
-        Connection *conn = serv->get_connection_verify(fd);
+#ifndef _WIN32
+    if (upgrade && !is_co_socket()) {
+        auto *serv = get_async_server();
+        auto *conn = serv->get_connection_verify(fd);
 
         if (conn && conn->websocket_status == websocket::STATUS_HANDSHAKE) {
             if (response.status == 101) {
                 conn->websocket_status = websocket::STATUS_ACTIVE;
             } else {
                 /* connection should be closed when handshake failed */
-                conn->websocket_status = websocket::STATUS_NONE;
+                conn->websocket_status = websocket::STATUS_HANDSHAKE_FAILED;
                 keepalive = 0;
             }
         }
     }
+#endif
     if (!keepalive) {
         close(this);
     }
@@ -904,7 +928,7 @@ bool HttpContext::set_header(const char *k, size_t klen, zval *zvalue, bool form
         if (http2) {
             swoole_strtolower(sw_tg_buffer()->str, klen);
         } else {
-            http_header_key_format(sw_tg_buffer()->str, klen);
+            http_response_header_key_format(sw_tg_buffer()->str, klen);
         }
         k = sw_tg_buffer()->str;
     }
@@ -913,7 +937,7 @@ bool HttpContext::set_header(const char *k, size_t klen, zval *zvalue, bool form
 }
 
 static PHP_METHOD(swoole_http_response, sendfile) {
-    HttpContext *ctx = php_swoole_http_response_get_and_check_context(ZEND_THIS);
+    HttpContext *ctx = http_response_get_and_check_context(ZEND_THIS);
     if (UNEXPECTED(!ctx)) {
         RETURN_FALSE;
     }
@@ -923,30 +947,37 @@ static PHP_METHOD(swoole_http_response, sendfile) {
         RETURN_FALSE;
     }
 
-    char *file;
-    size_t l_file;
+    zend_string *file;
     zend_long offset = 0;
     zend_long length = 0;
 
     ZEND_PARSE_PARAMETERS_START(1, 3)
-    Z_PARAM_STRING(file, l_file)
+    Z_PARAM_STR(file)
     Z_PARAM_OPTIONAL
     Z_PARAM_LONG(offset)
     Z_PARAM_LONG(length)
     ZEND_PARSE_PARAMETERS_END_EX(RETURN_FALSE);
 
-    if (l_file == 0) {
+    if (ZSTR_LEN(file) == 0) {
         php_swoole_error(E_WARNING, "file name is empty");
+        RETURN_FALSE;
+    }
+    if (offset < 0) {
+        php_swoole_error(E_WARNING, "parameter $offset[" ZEND_LONG_FMT "] must be greater than or equal to 0", offset);
+        RETURN_FALSE;
+    }
+    if (length < 0) {
+        php_swoole_error(E_WARNING, "parameter $length[" ZEND_LONG_FMT "] must be greater than or equal to 0", length);
         RETURN_FALSE;
     }
 
     struct stat file_stat;
-    if (stat(file, &file_stat) < 0) {
-        php_swoole_sys_error(E_WARNING, "stat(%s) failed", file);
+    if (stat(file->val, &file_stat) < 0) {
+        php_swoole_sys_error(E_WARNING, "stat(%s) failed", file->val);
         RETURN_FALSE;
     }
     if (!S_ISREG(file_stat.st_mode)) {
-        php_swoole_error(E_WARNING, "parameter $file[%s] given is not a regular file", file);
+        php_swoole_error(E_WARNING, "parameter $file[%s] given is not a regular file", file->val);
         swoole_set_last_error(SW_ERROR_SERVER_IS_NOT_REGULAR_FILE);
         RETURN_FALSE;
     }
@@ -968,15 +999,14 @@ static PHP_METHOD(swoole_http_response, sendfile) {
     if (swoole_isset_hook((enum swGlobalHookType) PHP_SWOOLE_HOOK_AFTER_RESPONSE)) {
         swoole_call_hook((enum swGlobalHookType) PHP_SWOOLE_HOOK_AFTER_RESPONSE, ctx);
     }
-    if (ctx->http2) {
-        RETURN_BOOL(ctx->http2_send_file(file, l_file, offset, length));
-    } else {
-        RETURN_BOOL(ctx->send_file(file, l_file, offset, length));
-    }
+    RETURN_BOOL(ctx->send_file(file, offset, length));
 }
 
-static bool inline php_swoole_http_response_create_cookie(HttpCookie *cookie, zval *zobject) {
-    HttpContext *ctx = php_swoole_http_response_get_and_check_context(zobject);
+static bool inline http_response_create_cookie(HttpCookie *cookie, zval *zobject) {
+    HttpContext *ctx = http_response_get_and_check_context(zobject);
+    if (ctx == nullptr || cookie == nullptr) {
+        return false;
+    }
 
     zend_string *cookie_str = cookie->toString();
     if (!cookie_str) {
@@ -992,7 +1022,7 @@ static bool inline php_swoole_http_response_create_cookie(HttpCookie *cookie, zv
     return true;
 }
 
-static void php_swoole_http_response_set_cookie(INTERNAL_FUNCTION_PARAMETERS, const bool encode) {
+static void http_response_set_cookie(INTERNAL_FUNCTION_PARAMETERS, const bool encode) {
     zval *name_or_object;
     zend_string *value = nullptr, *path = nullptr, *domain = nullptr, *sameSite = nullptr, *priority = nullptr;
     zend_long expires = 0;
@@ -1026,12 +1056,16 @@ static void php_swoole_http_response_set_cookie(INTERNAL_FUNCTION_PARAMETERS, co
             ->withSameSite(sameSite)
             ->withPriority(priority)
             ->withPartitioned(partitioned);
-        result = php_swoole_http_response_create_cookie(&cookie, ZEND_THIS);
+        result = http_response_create_cookie(&cookie, ZEND_THIS);
     } else if (ZVAL_IS_OBJECT(name_or_object)) {
+        if (!instanceof_function(Z_OBJCE_P(name_or_object), swoole_http_cookie_ce)) {
+            php_swoole_error(E_WARNING, "The first argument must be a string or a Http\\Cookie object");
+            RETURN_FALSE;
+        }
         HttpCookie *cookie = php_swoole_http_get_cooke_safety(name_or_object);
-        result = php_swoole_http_response_create_cookie(cookie, ZEND_THIS);
+        result = http_response_create_cookie(cookie, ZEND_THIS);
     } else {
-        php_swoole_error(E_WARNING, "The first argument must be a string or an cookie object");
+        php_swoole_error(E_WARNING, "The first argument must be a string or a Http\\Cookie object");
         result = false;
     }
 
@@ -1039,11 +1073,11 @@ static void php_swoole_http_response_set_cookie(INTERNAL_FUNCTION_PARAMETERS, co
 }
 
 static PHP_METHOD(swoole_http_response, cookie) {
-    php_swoole_http_response_set_cookie(INTERNAL_FUNCTION_PARAM_PASSTHRU, true);
+    http_response_set_cookie(INTERNAL_FUNCTION_PARAM_PASSTHRU, true);
 }
 
 static PHP_METHOD(swoole_http_response, rawcookie) {
-    php_swoole_http_response_set_cookie(INTERNAL_FUNCTION_PARAM_PASSTHRU, false);
+    http_response_set_cookie(INTERNAL_FUNCTION_PARAM_PASSTHRU, false);
 }
 
 static PHP_METHOD(swoole_http_response, status) {
@@ -1057,21 +1091,61 @@ static PHP_METHOD(swoole_http_response, status) {
     Z_PARAM_STRING(reason, reason_len)
     ZEND_PARSE_PARAMETERS_END_EX(RETURN_FALSE);
 
-    HttpContext *ctx = php_swoole_http_response_get_and_check_context(ZEND_THIS);
+    HttpContext *ctx = http_response_get_and_check_context(ZEND_THIS);
     if (UNEXPECTED(!ctx)) {
         RETURN_FALSE;
     }
 
     ctx->response.status = http_status;
+    if (ctx->response.reason) {
+        efree(ctx->response.reason);
+    }
     ctx->response.reason = reason_len > 0 ? estrndup(reason, reason_len) : nullptr;
     RETURN_TRUE;
+}
+
+static PHP_METHOD(swoole_http_response, disconnect) {
+    HttpContext *ctx = php_swoole_http_response_get_context(ZEND_THIS);
+    if (UNEXPECTED(!ctx)) {
+        swoole_set_last_error(SW_ERROR_SESSION_CLOSED);
+        RETURN_FALSE;
+    }
+    if (UNEXPECTED(!ctx->is_co_socket() || !ctx->upgrade)) {
+        php_swoole_fatal_error(E_WARNING, "fd[%ld] is not a websocket conncetion", ctx->fd);
+        RETURN_FALSE;
+    }
+
+    zend_long code = WebSocket::CLOSE_NORMAL;
+    zend_string *reason = zend_empty_string;
+    zend_long flags = WebSocket::FLAG_FIN;
+
+    ZEND_PARSE_PARAMETERS_START(0, 2)
+    Z_PARAM_OPTIONAL
+    Z_PARAM_LONG(code)
+    Z_PARAM_STR(reason)
+    ZEND_PARSE_PARAMETERS_END_EX(RETURN_FALSE);
+
+    String *http_buffer = ctx->get_write_buffer();
+
+    zval zdata = {};
+    ZVAL_STR(&zdata, reason);
+
+    FrameObject frame(&zdata, WebSocket::OPCODE_CLOSE, flags, code);
+
+    if (sw_unlikely(!frame.pack(http_buffer))) {
+        swoole_set_last_error(SW_ERROR_WEBSOCKET_PACK_FAILED);
+        RETURN_FALSE;
+    }
+
+    RETVAL_BOOL(ctx->send(ctx, http_buffer->str, http_buffer->length));
+    ctx->close(ctx);
 }
 
 static PHP_METHOD(swoole_http_response, header) {
     char *k;
     size_t klen;
     zval *zvalue;
-    zend_bool format = 1;
+    zend_bool format = true;
 
     ZEND_PARSE_PARAMETERS_START(2, 3)
     Z_PARAM_STRING(k, klen)
@@ -1080,7 +1154,7 @@ static PHP_METHOD(swoole_http_response, header) {
     Z_PARAM_BOOL(format)
     ZEND_PARSE_PARAMETERS_END_EX(RETURN_FALSE);
 
-    HttpContext *ctx = php_swoole_http_response_get_and_check_context(ZEND_THIS);
+    HttpContext *ctx = http_response_get_and_check_context(ZEND_THIS);
     if (UNEXPECTED(!ctx)) {
         RETURN_FALSE;
     }
@@ -1097,7 +1171,7 @@ static PHP_METHOD(swoole_http_response, trailer) {
     Z_PARAM_STRING_EX(v, vlen, 1, 0)
     ZEND_PARSE_PARAMETERS_END_EX(RETURN_FALSE);
 
-    HttpContext *ctx = php_swoole_http_response_get_and_check_context(ZEND_THIS);
+    HttpContext *ctx = http_response_get_and_check_context(ZEND_THIS);
     if (!ctx) {
         RETURN_FALSE;
     }
@@ -1119,19 +1193,33 @@ static PHP_METHOD(swoole_http_response, trailer) {
 }
 
 static PHP_METHOD(swoole_http_response, ping) {
-    HttpContext *ctx = php_swoole_http_response_get_and_check_context(ZEND_THIS);
+    HttpContext *ctx = php_swoole_http_response_get_context(ZEND_THIS);
     if (UNEXPECTED(!ctx)) {
         RETURN_FALSE;
     }
-    if (UNEXPECTED(!ctx->http2)) {
-        php_swoole_fatal_error(E_WARNING, "fd[%ld] is not a HTTP2 conncetion", ctx->fd);
+
+    zend_string *zdata = zend_empty_string;
+
+    ZEND_PARSE_PARAMETERS_START(0, 1)
+    Z_PARAM_OPTIONAL
+    Z_PARAM_STR(zdata)
+    ZEND_PARSE_PARAMETERS_END_EX(RETURN_FALSE);
+
+    if (ctx->http2) {
+        RETURN_BOOL(swoole_http2_server_ping(ctx));
+    } else if (ctx->websocket) {
+        String *buffer = ctx->get_write_buffer();
+        buffer->clear();
+        WebSocket::encode(buffer, ZSTR_VAL(zdata), ZSTR_LEN(zdata), WebSocket::OPCODE_PING, WebSocket::FLAG_FIN);
+        RETURN_BOOL(ctx->send(ctx, buffer->str, buffer->length));
+    } else {
+        php_swoole_fatal_error(E_WARNING, "only supports websocket or http2 client");
         RETURN_FALSE;
     }
-    SW_CHECK_RETURN(swoole_http2_server_ping(ctx));
 }
 
 static PHP_METHOD(swoole_http_response, goaway) {
-    HttpContext *ctx = php_swoole_http_response_get_and_check_context(ZEND_THIS);
+    HttpContext *ctx = http_response_get_and_check_context(ZEND_THIS);
     if (UNEXPECTED(!ctx)) {
         RETURN_FALSE;
     }
@@ -1141,24 +1229,23 @@ static PHP_METHOD(swoole_http_response, goaway) {
     }
 
     zend_long error_code = SW_HTTP2_ERROR_NO_ERROR;
-    char *debug_data = nullptr;
-    size_t debug_data_len = 0;
+    zend_string *debug_data = nullptr;
 
     ZEND_PARSE_PARAMETERS_START(0, 2)
     Z_PARAM_OPTIONAL
     Z_PARAM_LONG(error_code)
-    Z_PARAM_STRING(debug_data, debug_data_len)
+    Z_PARAM_STR_OR_NULL(debug_data)
     ZEND_PARSE_PARAMETERS_END_EX(RETURN_FALSE);
 
-    SW_CHECK_RETURN(swoole_http2_server_goaway(ctx, error_code, debug_data, debug_data_len));
+    RETURN_BOOL(swoole_http2_server_goaway(ctx, error_code, debug_data));
 }
 
 static PHP_METHOD(swoole_http_response, upgrade) {
-    HttpContext *ctx = php_swoole_http_response_get_and_check_context(ZEND_THIS);
+    HttpContext *ctx = http_response_get_and_check_context(ZEND_THIS);
     if (UNEXPECTED(!ctx)) {
         RETURN_FALSE;
     }
-    if (UNEXPECTED(!ctx->co_socket)) {
+    if (UNEXPECTED(!ctx->is_co_socket())) {
         php_swoole_fatal_error(E_WARNING, "async server dose not support protocol upgrade");
         RETURN_FALSE;
     }
@@ -1171,7 +1258,7 @@ static PHP_METHOD(swoole_http_response, push) {
         swoole_set_last_error(SW_ERROR_SESSION_CLOSED);
         RETURN_FALSE;
     }
-    if (UNEXPECTED(!ctx->co_socket || !ctx->upgrade)) {
+    if (UNEXPECTED(!ctx->is_co_socket() || !ctx->upgrade)) {
         php_swoole_fatal_error(E_WARNING, "fd[%ld] is not a websocket conncetion", ctx->fd);
         RETURN_FALSE;
     }
@@ -1193,17 +1280,19 @@ static PHP_METHOD(swoole_http_response, push) {
     }
 
     String *http_buffer = ctx->get_write_buffer();
-    http_buffer->clear();
-    if (php_swoole_websocket_frame_is_object(zdata)) {
-        if (php_swoole_websocket_frame_object_pack(http_buffer, zdata, 0, ctx->websocket_compression) < 0) {
-            RETURN_FALSE;
-        }
-    } else {
-        if (php_swoole_websocket_frame_pack(
-                http_buffer, zdata, opcode, flags & WebSocket::FLAGS_ALL, 0, ctx->websocket_compression) < 0) {
-            RETURN_FALSE;
-        }
+
+    FrameObject frame(zdata, opcode, flags);
+    sw_unset_bit(frame.flags, WebSocket::FLAG_MASK);
+
+    if (ctx->websocket_compression) {
+        sw_set_bit(frame.flags, WebSocket::FLAG_COMPRESS);
     }
+
+    if (sw_unlikely(!frame.pack(http_buffer))) {
+        swoole_set_last_error(SW_ERROR_WEBSOCKET_PACK_FAILED);
+        RETURN_FALSE;
+    }
+
     RETURN_BOOL(ctx->send(ctx, http_buffer->str, http_buffer->length));
 }
 
@@ -1216,13 +1305,180 @@ static PHP_METHOD(swoole_http_response, close) {
     RETURN_BOOL(ctx->close(ctx));
 }
 
+ssize_t WebSocket::send_frame(const swoole::WebSocketSettings &settings,
+                              SocketImpl *sock,
+                              uchar opcode,
+                              uchar flags,
+                              const char *payload,
+                              size_t payload_length) {
+    if (settings.in_server) {
+        sw_unset_bit(flags, WebSocket::FLAG_MASK);
+    } else {
+        sw_set_bit(flags, WebSocket::FLAG_MASK);
+    }
+    auto wbuf = sock->get_write_buffer();
+    wbuf->clear();
+    WebSocket::encode(wbuf, payload, payload_length, opcode, flags);
+    return sock->send(wbuf->str, wbuf->length);
+}
+
+/**
+ * return_value is object means success.
+ * return_value is false means socket.read() method returning -1.
+ * return_value is null means other error.
+ * return_value is empry string means socket is closed.
+ * the opcode is returned so the caller can decide when to release the continue_frame_buffer.
+ */
+void WebSocket::recv_frame(const WebSocketSettings &settings,
+                           std::shared_ptr<String> &continue_frame_buffer,
+                           SocketImpl *sock,
+                           zval *return_value,
+                           double timeout) {
+    zval zpayload;
+    const size_t max_frame_size = sock->protocol.package_max_length;
+
+    do {
+        ssize_t retval = sock->recv_packet(timeout);
+        if (retval < 0) {
+            RETURN_FALSE;
+        } else if (retval == 0) {
+            RETURN_EMPTY_STRING();
+        }
+
+        auto buffer = sock->get_read_buffer();
+        WebSocket::Frame frame{};
+
+        if (sw_unlikely(static_cast<size_t>(buffer->length) < sizeof(frame.header))) {
+            swoole_set_last_error(SW_ERROR_PROTOCOL_ERROR);
+            RETURN_NULL();
+        }
+
+        if (sw_unlikely(!WebSocket::decode(&frame, buffer))) {
+            swoole_set_last_error(SW_ERROR_PROTOCOL_ERROR);
+            RETURN_NULL();
+        }
+
+        uchar opcode = frame.header.OPCODE;
+        bool should_respond = false;
+        if (opcode == WebSocket::OPCODE_PING) {
+            if (!settings.open_ping_frame) {
+                WebSocket::send_frame(
+                    settings, sock, WebSocket::OPCODE_PONG, WebSocket::FLAG_FIN, frame.payload, frame.payload_length);
+                continue;
+            }
+            should_respond = true;
+        }
+        if (opcode == WebSocket::OPCODE_PONG) {
+            if (!settings.open_pong_frame) {
+                continue;
+            }
+            should_respond = true;
+        }
+        if (opcode == WebSocket::OPCODE_CLOSE) {
+            if (!settings.open_close_frame) {
+                WebSocket::send_frame(
+                    settings, sock, WebSocket::OPCODE_CLOSE, WebSocket::FLAG_FIN, frame.payload, frame.payload_length);
+                continue;
+            }
+            should_respond = true;
+        }
+
+        if (should_respond) {
+            ZVAL_STRINGL(&zpayload, frame.payload, frame.payload_length);
+            WebSocket::construct_frame(return_value, opcode, &zpayload, WebSocket::FLAG_FIN);
+            zval_ptr_dtor(&zpayload);
+            zend::object_set(return_value, ZEND_STRL("fd"), sock->get_fd());
+            return;
+        }
+
+        if (opcode == WebSocket::OPCODE_CONTINUATION) {
+            if (sw_unlikely(!continue_frame_buffer)) {
+                swoole_warning("A continuation frame cannot stand alone and MUST be preceded by an initial frame whose "
+                               "opcode indicates either text or binary data.");
+                RETURN_NULL();
+            }
+
+            if (sw_unlikely(continue_frame_buffer->length + frame.payload_length > max_frame_size)) {
+                swoole_set_last_error(SW_ERROR_PACKAGE_LENGTH_TOO_LARGE);
+                RETURN_NULL();
+            }
+
+            if (sw_likely(frame.payload)) {
+                continue_frame_buffer->append(frame.payload, frame.payload_length);
+            }
+
+            if (frame.header.FIN) {
+                uchar complete_opcode = 0;
+                uchar complete_flags = 0;
+                WebSocket::parse_ext_flags(continue_frame_buffer->offset, &complete_opcode, &complete_flags);
+
+                if (complete_flags & WebSocket::FLAG_RSV1) {
+                    if (sw_unlikely(!FrameObject::uncompress(
+                            &zpayload, continue_frame_buffer->str, continue_frame_buffer->length))) {
+                        continue_frame_buffer.reset();
+                        swoole_set_last_error(SW_ERROR_PROTOCOL_ERROR);
+                        RETURN_NULL();
+                    }
+                } else {
+                    zend::assign_zend_string_by_val(
+                        &zpayload, continue_frame_buffer->str, continue_frame_buffer->length);
+                    Z_TRY_ADDREF(zpayload);
+                }
+
+                sw_set_bit(complete_flags, WebSocket::FLAG_FIN);
+                WebSocket::construct_frame(return_value, complete_opcode, &zpayload, complete_flags);
+                zend::object_set(return_value, ZEND_STRL("fd"), sock->get_fd());
+                zval_ptr_dtor(&zpayload);
+                /**
+                 * The final frame of the continuous frame sequence has been received,
+                 * and the complete message has been assembled. Memory can be released immediately.
+                 */
+                continue_frame_buffer.reset();
+                return;
+            }
+        } else {
+            if (sw_unlikely(continue_frame_buffer)) {
+                swoole_warning("All fragments of a message, except for the initial frame, must use the continuation "
+                               "frame opcode(0).");
+                RETURN_NULL();
+            }
+            if (frame.header.FIN) {
+                if (frame.compressed()) {
+                    if (sw_unlikely(!FrameObject::uncompress(&zpayload, frame.payload, frame.payload_length))) {
+                        swoole_set_last_error(SW_ERROR_PROTOCOL_ERROR);
+                        RETURN_NULL();
+                    }
+                } else {
+                    ZVAL_STRINGL(&zpayload, frame.payload, frame.payload_length);
+                }
+                WebSocket::construct_frame(return_value, frame.header.OPCODE, &zpayload, frame.get_flags());
+                zend::object_set(return_value, ZEND_STRL("fd"), sock->get_fd());
+                zval_ptr_dtor(&zpayload);
+                return;
+            } else {
+                if (sw_unlikely(frame.payload_length > max_frame_size)) {
+                    swoole_set_last_error(SW_ERROR_PACKAGE_LENGTH_TOO_LARGE);
+                    RETURN_NULL();
+                }
+                continue_frame_buffer = std::make_shared<String>(
+                    (frame.payload_length > 0 ? frame.payload_length : SW_WEBSOCKET_DEFAULT_BUFFER),
+                    sw_zend_string_allocator());
+                continue_frame_buffer->offset = WebSocket::get_ext_flags(frame.header.OPCODE, frame.get_flags());
+                if (sw_likely(frame.payload)) {
+                    continue_frame_buffer->append(frame.payload, frame.payload_length);
+                }
+            }
+        }
+    } while (true);
+}
+
 static PHP_METHOD(swoole_http_response, recv) {
     HttpContext *ctx = php_swoole_http_response_get_context(ZEND_THIS);
     if (UNEXPECTED(!ctx)) {
         swoole_set_last_error(SW_ERROR_SESSION_CLOSED);
         RETURN_FALSE;
     }
-    if (UNEXPECTED(!ctx->co_socket || !ctx->upgrade)) {
+    if (UNEXPECTED(!ctx->is_co_socket() || !ctx->upgrade)) {
         php_swoole_fatal_error(E_WARNING, "fd[%ld] is not a websocket conncetion", ctx->fd);
         RETURN_FALSE;
     }
@@ -1234,31 +1490,19 @@ static PHP_METHOD(swoole_http_response, recv) {
     Z_PARAM_DOUBLE(timeout)
     ZEND_PARSE_PARAMETERS_END_EX(RETURN_FALSE);
 
-    Socket *sock = (Socket *) ctx->private_data;
-    ssize_t retval = sock->recv_packet(timeout);
-    String _tmp;
-
-    if (retval < 0) {
-        swoole_set_last_error(sock->errCode);
-        RETURN_FALSE;
-    } else if (retval == 0) {
-        RETURN_EMPTY_STRING();
-    } else {
-        _tmp.str = sock->get_read_buffer()->str;
-        _tmp.length = retval;
-
-#ifdef SW_HAVE_ZLIB
-        php_swoole_websocket_frame_unpack_ex(&_tmp, return_value, ctx->websocket_compression);
-#else
-        php_swoole_websocket_frame_unpack(&_tmp, return_value);
-#endif
-        zend_update_property_long(
-            swoole_websocket_frame_ce, SW_Z8_OBJ_P(return_value), ZEND_STRL("fd"), sock->get_fd());
+    WebSocket::recv_frame(
+        ctx->websocket_settings, ctx->continue_frame_buffer, ctx->get_co_socket(), return_value, timeout);
+    if (ZVAL_IS_EMPTY_STRING(return_value)) {
+        ctx->close(ctx);
+        return;
+    }
+    if (sw_unlikely(ZVAL_IS_NULL(return_value))) {
+        ZVAL_FALSE(return_value);
     }
 }
 
 static PHP_METHOD(swoole_http_response, detach) {
-    HttpContext *ctx = php_swoole_http_response_get_and_check_context(ZEND_THIS);
+    HttpContext *ctx = http_response_get_and_check_context(ZEND_THIS);
     if (!ctx) {
         RETURN_FALSE;
     }
@@ -1269,9 +1513,9 @@ static PHP_METHOD(swoole_http_response, detach) {
 static PHP_METHOD(swoole_http_response, create) {
     zval *zobject = nullptr;
     zval *zrequest = nullptr;
+    zval *zsocket = nullptr;
     zend_long fd = -1;
     Server *serv = nullptr;
-    Socket *sock = nullptr;
     HttpContext *ctx = nullptr;
 
     ZEND_PARSE_PARAMETERS_START(1, 2)
@@ -1282,15 +1526,18 @@ static PHP_METHOD(swoole_http_response, create) {
 
     if (ZVAL_IS_OBJECT(zobject)) {
     _type_detect:
+#ifndef _WIN32
         if (instanceof_function(Z_OBJCE_P(zobject), swoole_server_ce)) {
             serv = php_swoole_server_get_and_check_server(zobject);
             if (serv->get_connection_verify(fd) == nullptr) {
                 php_swoole_fatal_error(E_WARNING, "parameter $2 (%ld) must be valid connection session_id", (long) fd);
                 RETURN_FALSE;
             }
-        } else if (sw_zval_is_co_socket(zobject)) {
-            sock = php_swoole_get_socket(zobject);
-            fd = sock->get_fd();
+        } else
+#endif
+        if (sw_zval_is_co_socket(zobject)) {
+            zsocket = zobject;
+            fd = php_swoole_get_socket(zobject)->get_fd();
         } else {
         _bad_type:
             php_swoole_fatal_error(E_WARNING, "parameter $1 must be instanceof Server or Coroutine\\Socket");
@@ -1298,23 +1545,35 @@ static PHP_METHOD(swoole_http_response, create) {
         }
     } else if (ZVAL_IS_ARRAY(zobject)) {
         zrequest = zend_hash_index_find(Z_ARR_P(zobject), 1);
-        if (!ZVAL_IS_OBJECT(zrequest) || !instanceof_function(Z_OBJCE_P(zrequest), swoole_http_request_ce)) {
+        if (zrequest == nullptr || !ZVAL_IS_OBJECT(zrequest) ||
+            !instanceof_function(Z_OBJCE_P(zrequest), swoole_http_request_ce)) {
             php_swoole_fatal_error(E_WARNING, "parameter $1.second must be instanceof Http\\Request");
             RETURN_FALSE;
         }
         zobject = zend_hash_index_find(Z_ARR_P(zobject), 0);
-        if (!ZVAL_IS_OBJECT(zobject)) {
+        if (zobject == nullptr || !ZVAL_IS_OBJECT(zobject)) {
             goto _bad_type;
         } else {
             ctx = php_swoole_http_request_get_context(zrequest);
+            if (ctx == nullptr) {
+                zend_throw_exception_ex(
+                    swoole_exception_ce, SW_ERROR_INVALID_PARAMS, "parameter $1.second has no valid Http\\Request context");
+                RETURN_FALSE;
+            }
             goto _type_detect;
         }
     } else {
         fd = zval_get_long(zobject);
+#ifndef _WIN32
         serv = sw_server();
+#endif
     }
 
-    if (serv && !serv->is_started()) {
+    if (serv
+#ifndef _WIN32
+        && !serv->is_started()
+#endif
+    ) {
         php_swoole_fatal_error(E_WARNING, "server is not running");
         RETURN_FALSE;
     }
@@ -1324,22 +1583,28 @@ static PHP_METHOD(swoole_http_response, create) {
         ctx->keepalive = 1;
 
         if (serv) {
+#ifndef _WIN32
             ctx->init(serv);
-        } else if (sock) {
-            ctx->init(sock);
+#endif
+        } else if (zsocket) {
+            ctx->init(zsocket);
             swoole_llhttp_parser_init(&ctx->parser, HTTP_REQUEST, (void *) ctx);
         } else {
             delete ctx;
-            assert(0);
+            zend_throw_exception_ex(
+                swoole_exception_ce, SW_ERROR_INVALID_PARAMS, "failed to create Http\\Response from the given arguments");
             RETURN_FALSE;
         }
     } else {
         if (serv) {
+#ifndef _WIN32
             ctx->bind(serv);
-        } else if (sock) {
-            ctx->bind(sock);
+#endif
+        } else if (zsocket) {
+            ctx->bind(zsocket);
         } else {
-            assert(0);
+            zend_throw_exception_ex(
+                swoole_exception_ce, SW_ERROR_INVALID_PARAMS, "failed to bind Http\\Response to the given context");
             RETURN_FALSE;
         }
     }
@@ -1350,7 +1615,7 @@ static PHP_METHOD(swoole_http_response, create) {
     ctx->response.zobject = return_value;
     sw_copy_to_stack(ctx->response.zobject, ctx->response._zobject);
     zend_update_property_long(swoole_http_response_ce, SW_Z8_OBJ_P(return_value), ZEND_STRL("fd"), fd);
-    if (ctx->co_socket) {
+    if (ctx->is_co_socket()) {
         zend_update_property_ex(
             swoole_http_response_ce, SW_Z8_OBJ_P(ctx->response.zobject), SW_ZSTR_KNOWN(SW_ZEND_STR_SOCKET), zobject);
     }
@@ -1369,7 +1634,7 @@ static PHP_METHOD(swoole_http_response, redirect) {
     Z_PARAM_ZVAL_EX(zhttp_code, 1, 0)
     ZEND_PARSE_PARAMETERS_END_EX(RETURN_FALSE);
 
-    HttpContext *ctx = php_swoole_http_response_get_and_check_context(ZEND_THIS);
+    HttpContext *ctx = http_response_get_and_check_context(ZEND_THIS);
     if (UNEXPECTED(!ctx)) {
         RETURN_FALSE;
     }
@@ -1380,13 +1645,7 @@ static PHP_METHOD(swoole_http_response, redirect) {
     } else {
         ctx->response.status = 302;
     }
-
-    zval zkey;
-    ZVAL_STRINGL(&zkey, "Location", 8);
-    sw_zend_call_method_with_2_params(ZEND_THIS, nullptr, nullptr, "header", return_value, &zkey, zurl);
-    zval_ptr_dtor(&zkey);
-    if (!Z_BVAL_P(return_value)) {
-        return;
-    }
+    // header
+    ctx->set_header(ZEND_STRL("Location"), zurl, false);
     ctx->end(nullptr, return_value);
 }

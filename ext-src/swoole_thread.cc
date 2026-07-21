@@ -19,8 +19,10 @@
 
 #ifdef SW_THREAD
 
+#ifndef _WIN32
 #include <sys/ipc.h>
 #include <sys/resource.h>
+#endif
 
 #include <atomic>
 
@@ -160,6 +162,7 @@ void php_swoole_thread_minit(int module_number) {
         swoole_thread_ce, ZEND_STRL("HARDWARE_CONCURRENCY"), std::thread::hardware_concurrency());
     zend_declare_class_constant_string(swoole_thread_ce, ZEND_STRL("API_NAME"), tsrm_api_name());
 
+#ifndef _WIN32
     zend_declare_class_constant_long(swoole_thread_ce, ZEND_STRL("SCHED_OTHER"), SCHED_OTHER);
     zend_declare_class_constant_long(swoole_thread_ce, ZEND_STRL("SCHED_FIFO"), SCHED_FIFO);
     zend_declare_class_constant_long(swoole_thread_ce, ZEND_STRL("SCHED_RR"), SCHED_RR);
@@ -175,6 +178,7 @@ void php_swoole_thread_minit(int module_number) {
 #ifdef SCHED_DEADLINE
     zend_declare_class_constant_long(swoole_thread_ce, ZEND_STRL("SCHED_DEADLINE"), SCHED_DEADLINE);
 #endif
+#endif
 
     SW_INIT_CLASS_ENTRY_DATA_OBJECT(swoole_thread_error, "Swoole\\Thread\\Error");
     zend_declare_property_long(swoole_thread_error_ce, ZEND_STRL("code"), 0, ZEND_ACC_PUBLIC | ZEND_ACC_READONLY);
@@ -184,7 +188,7 @@ static PHP_METHOD(swoole_thread, __construct) {
     char *script_file;
     size_t l_script_file;
     zval *args;
-    int argc;
+    int argc = 0;
     ZendArray *argv = nullptr;
 
     ZEND_PARSE_PARAMETERS_START(1, -1)
@@ -248,7 +252,11 @@ static PHP_METHOD(swoole_thread, getArguments) {
 }
 
 static PHP_METHOD(swoole_thread, getId) {
+#ifdef _WIN32
+    RETURN_LONG((zend_long) GetCurrentThreadId());
+#else
     RETURN_LONG((zend_long) pthread_self());
+#endif
 }
 
 static PHP_METHOD(swoole_thread, getExitStatus) {
@@ -305,6 +313,24 @@ static PHP_METHOD(swoole_thread, setPriority) {
     Z_PARAM_LONG(policy)
     ZEND_PARSE_PARAMETERS_END();
 
+#ifdef _WIN32
+    int winPriorities[] = {
+        THREAD_PRIORITY_IDLE,           // 0
+        THREAD_PRIORITY_LOWEST,         // 1
+        THREAD_PRIORITY_BELOW_NORMAL,   // 2
+        THREAD_PRIORITY_NORMAL,         // 3
+        THREAD_PRIORITY_ABOVE_NORMAL,   // 4
+        THREAD_PRIORITY_HIGHEST,        // 5
+        THREAD_PRIORITY_TIME_CRITICAL   // 6
+    };
+
+    int idx = priority;
+    if (idx < 0) idx = 0;
+    if (idx > 6) idx = 6;
+
+    BOOL retval = SetThreadPriority(GetCurrentThread(), winPriorities[idx]);
+    RETURN_BOOL(retval != 0);
+#else
     struct sched_param param;
     if (policy == -1) {
         pthread_setschedparam(pthread_self(), policy, &param);
@@ -318,9 +344,76 @@ static PHP_METHOD(swoole_thread, setPriority) {
         php_swoole_sys_error(E_WARNING, "pthread_setschedparam() failed");
         RETURN_FALSE;
     }
+#endif
 }
 
 static PHP_METHOD(swoole_thread, getPriority) {
+#ifdef _WIN32
+    HANDLE currentProcess = GetCurrentProcess();
+    HANDLE currentThread = GetCurrentThread();
+
+    DWORD processClass = GetPriorityClass(currentProcess);
+    int threadPriority = GetThreadPriority(currentThread);
+
+    if (threadPriority == THREAD_PRIORITY_ERROR_RETURN) {
+        php_swoole_error(E_WARNING, "GetThreadPriority() failed");
+        RETURN_FALSE;
+    }
+
+    array_init(return_value);
+
+    int combinedPriority = 0;
+    switch (processClass) {
+        case REALTIME_PRIORITY_CLASS:
+            combinedPriority = 20;
+            break;
+        case HIGH_PRIORITY_CLASS:
+            combinedPriority = 10;
+            break;
+        case ABOVE_NORMAL_PRIORITY_CLASS:
+            combinedPriority = 5;
+            break;
+        case NORMAL_PRIORITY_CLASS:
+            combinedPriority = 0;
+            break;
+        case BELOW_NORMAL_PRIORITY_CLASS:
+            combinedPriority = -5;
+            break;
+        case IDLE_PRIORITY_CLASS:
+            combinedPriority = -15;
+            break;
+    }
+
+    switch (threadPriority) {
+        case THREAD_PRIORITY_TIME_CRITICAL:
+            combinedPriority += 5;
+            break;
+        case THREAD_PRIORITY_HIGHEST:
+            combinedPriority += 3;
+            break;
+        case THREAD_PRIORITY_ABOVE_NORMAL:
+            combinedPriority += 1;
+            break;
+        case THREAD_PRIORITY_NORMAL:
+            break;
+        case THREAD_PRIORITY_BELOW_NORMAL:
+            combinedPriority -= 1;
+            break;
+        case THREAD_PRIORITY_LOWEST:
+            combinedPriority -= 3;
+            break;
+        case THREAD_PRIORITY_IDLE:
+            combinedPriority -= 5;
+            break;
+    }
+
+    add_assoc_long_ex(return_value, ZEND_STRL("policy"), processClass);
+    add_assoc_long_ex(return_value, ZEND_STRL("priority"), combinedPriority);
+
+    add_assoc_long_ex(return_value, ZEND_STRL("process_priority_class"), processClass);
+    add_assoc_long_ex(return_value, ZEND_STRL("thread_priority"), threadPriority);
+
+#else
     struct sched_param param;
     int policy;
     if (pthread_getschedparam(pthread_self(), &policy, &param) != 0) {
@@ -331,6 +424,7 @@ static PHP_METHOD(swoole_thread, getPriority) {
     array_init(return_value);
     add_assoc_long_ex(return_value, ZEND_STRL("policy"), policy);
     add_assoc_long_ex(return_value, ZEND_STRL("priority"), param.sched_priority);
+#endif
 }
 
 static PHP_METHOD(swoole_thread, getNativeId) {
@@ -421,11 +515,7 @@ void php_swoole_thread_start(std::shared_ptr<Thread> thread, zend_string *file, 
 
     PG(expose_php) = false;
     PG(auto_globals_jit) = true;
-#if PHP_VERSION_ID >= 80100
     PG(enable_dl) = false;
-#else
-    PG(enable_dl) = 0;
-#endif
 
     swoole_thread_init(false);
 
@@ -440,6 +530,10 @@ void php_swoole_thread_start(std::shared_ptr<Thread> thread, zend_string *file, 
     SG(request_info).no_headers = true;
     SG(request_info).path_translated = request_info.path_translated;
     SG(request_info).argc = request_info.argc;
+
+#if PHP_VERSION_ID >= 80500
+    refresh_memory_manager();
+#endif
 
     zend_stream_init_filename(&file_handle, ZSTR_VAL(file));
     file_handle.primary_script = true;
@@ -469,16 +563,16 @@ void php_swoole_thread_start(std::shared_ptr<Thread> thread, zend_string *file, 
 _startup_error:
     zend_string_release(file);
     thread->exit(EG(exit_status));
-    ts_free_thread();
     swoole_thread_clean(false);
+    ts_free_thread();
     thread_num.fetch_sub(1);
 }
 
-size_t sw_active_thread_count(void) {
+size_t sw_active_thread_count() {
     return thread_num.load();
 }
 
-void php_swoole_thread_bailout(void) {
+void php_swoole_thread_bailout() {
     if (thread_bailout) {
         EG(bailout) = thread_bailout;
     }
@@ -498,7 +592,7 @@ int php_swoole_thread_stream_cast(zval *zstream) {
 }
 
 int php_swoole_thread_co_socket_cast(zval *zvalue, swSocketType *type) {
-    swoole::coroutine::Socket *socket = php_swoole_get_socket(zvalue);
+    SocketImpl *socket = php_swoole_get_socket(zvalue);
     if (!socket) {
         return -1;
     }
@@ -527,8 +621,8 @@ void php_swoole_thread_stream_create(zval *return_value, zend_long sockfd) {
 }
 
 void php_swoole_thread_co_socket_create(zval *return_value, zend_long sockfd, swSocketType type) {
-    int newfd = dup(sockfd);
-    if (newfd < 0) {
+    swSocketFd newfd = (swSocketFd)dup((int)sockfd);
+    if (newfd == SW_BAD_SOCKET) {
     _error:
         object_init_ex(return_value, swoole_thread_error_ce);
         zend::object_set(return_value, ZEND_STRL("code"), errno);
@@ -921,7 +1015,7 @@ void ZendArray::strkey_incr(zval *zkey, zval *zvalue, zval *return_value) {
     zend::String skey(zkey);
 
     lock_.lock();
-    ArrayItem *item = static_cast<ArrayItem *>(zend_hash_find_ptr(&ht, skey.get()));
+    auto *item = static_cast<ArrayItem *>(zend_hash_find_ptr(&ht, skey.get()));
     if (item) {
         incr_update(item, zvalue, return_value);
     } else {
@@ -939,7 +1033,6 @@ void ZendArray::intkey_incr(zend_long index, zval *zvalue, zval *return_value) {
         incr_update(item, zvalue, return_value);
     } else {
         item = incr_create(zvalue, return_value);
-        item = new ArrayItem(zvalue);
         zend_hash_index_update_ptr(&ht, index, item);
     }
     lock_.unlock();
@@ -1022,7 +1115,7 @@ bool ZendArray::index_offsetSet(zend_long index, zval *zvalue) {
     auto item = new ArrayItem(zvalue);
     bool success = true;
     lock_.lock();
-    if (index > zend_hash_num_elements(&ht)) {
+    if (index < -1 || index > zend_hash_num_elements(&ht)) {
         success = false;
         delete item;
     } else if (index == -1 || index == zend_hash_num_elements(&ht)) {
@@ -1043,11 +1136,13 @@ bool ZendArray::index_incr(zval *zkey, zval *zvalue, zval *return_value) {
 
     bool success = true;
     lock_.lock();
-    if (index > zend_hash_num_elements(&ht)) {
+    if (index < -1 || index > zend_hash_num_elements(&ht)) {
         success = false;
     } else if (index == -1 || index == zend_hash_num_elements(&ht)) {
         auto item = incr_create(zvalue, return_value);
         zend_hash_next_index_insert_ptr(&ht, item);
+    } else if (!index_exists(index)) {
+        success = false;
     } else {
         auto item = static_cast<ArrayItem *>(zend_hash_index_find_ptr(&ht, index));
         incr_update(item, zvalue, return_value);
@@ -1064,17 +1159,17 @@ void ZendArray::index_offsetExists(zend_long index, zval *return_value) {
 
 void ZendArray::index_offsetUnset(zend_long index) {
     lock_.lock();
+    if (!index_exists(index)) {
+        lock_.unlock();
+        return;
+    }
     zend_long i = index;
     zend_long n = zend_hash_num_elements(&ht);
     HT_FLAGS(&ht) |= HASH_FLAG_PACKED | HASH_FLAG_STATIC_KEYS;
     auto item = static_cast<ArrayItem *>(zend_hash_index_find_ptr(&ht, index));
     delete item;
     while (i < n - 1) {
-#if PHP_VERSION_ID >= 80200
         Z_PTR(ht.arPacked[i]) = Z_PTR(ht.arPacked[i + 1]);
-#else
-        Z_PTR(ht.arData[i].val) = Z_PTR(ht.arData[i + 1].val);
-#endif
         i++;
     }
     ht.nNumUsed--;
@@ -1189,7 +1284,7 @@ ZendArray *ZendArray::from(zend_array *src) {
     zend_string *key;
     zend_ulong index;
     zval *tmp;
-    ZendArray *result = new ZendArray();
+    auto *result = new ZendArray();
     ZEND_HASH_FOREACH_KEY_VAL(src, index, key, tmp) {
         ZVAL_DEREF(tmp);
         if (key) {

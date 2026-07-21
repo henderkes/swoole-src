@@ -21,7 +21,9 @@
 #include <fcntl.h>
 
 #include <sys/stat.h>
+#ifndef _WIN32
 #include <sys/resource.h>
+#endif
 
 #ifdef __MACH__
 #include <sys/syslimits.h>
@@ -29,72 +31,25 @@
 
 #include <list>
 #include <set>
+#include <chrono>
 #include <random>
 
-#include "swoole_api.h"
 #include "swoole_string.h"
 #include "swoole_signal.h"
 #include "swoole_memory.h"
 #include "swoole_protocol.h"
 #include "swoole_util.h"
 #include "swoole_async.h"
-#include "swoole_c_api.h"
-#include "swoole_coroutine_c_api.h"
 #include "swoole_coroutine_system.h"
 #include "swoole_ssl.h"
 
-#if defined(__APPLE__) && defined(HAVE_CCRANDOMGENERATEBYTES)
-#include <Availability.h>
-#if (defined(__MAC_OS_X_VERSION_MIN_REQUIRED) && __MAC_OS_X_VERSION_MIN_REQUIRED >= 101000) ||                         \
-    (defined(__IPHONE_OS_VERSION_MIN_REQUIRED) && __IPHONE_OS_VERSION_MIN_REQUIRED >= 80000)
-#define OPENSSL_APPLE_CRYPTO_RANDOM 1
-#include <CommonCrypto/CommonCryptoError.h>
-#include <CommonCrypto/CommonRandom.h>
-#endif
-#endif
+#include "swoole_api.h"
+#include "swoole_coroutine_api.h"
 
 using swoole::Logger;
 using swoole::NameResolver;
 using swoole::String;
 using swoole::coroutine::System;
-
-#ifdef HAVE_GETRANDOM
-#include <sys/random.h>
-#else
-static ssize_t getrandom(void *buffer, size_t size, unsigned int __flags) {
-#if defined(HAVE_CCRANDOMGENERATEBYTES)
-    /*
-     * arc4random_buf on macOS uses ccrng_generate internally from which
-     * the potential error is silented to respect the portable arc4random_buf interface contract
-     */
-    if (CCRandomGenerateBytes(buffer, size) == kCCSuccess) {
-        return size;
-    }
-    return -1;
-#elif defined(HAVE_ARC4RANDOM)
-    arc4random_buf(buffer, size);
-    return size;
-#else
-    int fd = open("/dev/urandom", O_RDONLY);
-    if (fd < 0) {
-        return -1;
-    }
-
-    size_t read_bytes;
-    ssize_t n;
-    for (read_bytes = 0; read_bytes < size; read_bytes += (size_t) n) {
-        n = read(fd, (char *) buffer + read_bytes, size - read_bytes);
-        if (n <= 0) {
-            break;
-        }
-    }
-
-    close(fd);
-
-    return read_bytes;
-#endif
-}
-#endif
 
 swoole::Global SwooleG = {};
 thread_local swoole::ThreadGlobal SwooleTG = {};
@@ -127,7 +82,7 @@ static void bug_report_message_init() {
     SwooleG.bug_report_message += "\n" + std::string(SWOOLE_BUG_REPORT) + "\n";
 
     utsname u;
-    if (uname(&u) != -1) {
+    if (sw_uname(&u) != -1) {
         SwooleG.bug_report_message +=
             swoole::std_string::format("OS: %s %s %s %s\n", u.sysname, u.release, u.version, u.machine);
     }
@@ -136,9 +91,7 @@ static void bug_report_message_init() {
     SwooleG.bug_report_message += swoole::std_string::format("GCC_VERSION: %s\n", __VERSION__);
 #endif
 
-#ifdef SW_USE_OPENSSL
     SwooleG.bug_report_message += swoole_ssl_get_version_message();
-#endif
 }
 
 void swoole_init() {
@@ -155,8 +108,15 @@ void swoole_init() {
     SwooleG.std_allocator = {malloc, calloc, realloc, free};
     SwooleG.stdout_ = stdout;
     SwooleG.fatal_error = swoole_fatal_error_impl;
-    SwooleG.cpu_num = SW_MAX(1, sysconf(_SC_NPROCESSORS_ONLN));
+#ifdef _WIN32
+    SYSTEM_INFO si;
+    GetNativeSystemInfo(&si);
+    SwooleG.cpu_num = SW_MAX(1, (int) si.dwNumberOfProcessors);
+    SwooleG.pagesize = si.dwPageSize;
+#else
+    SwooleG.cpu_num = SW_MAX(1, swoole_get_available_cpu_num());
     SwooleG.pagesize = getpagesize();
+#endif
     SwooleG.max_file_content = SW_MAX_FILE_CONTENT;
 
     // DNS options
@@ -164,9 +124,13 @@ void swoole_init() {
     SwooleG.dns_resolvconf_path = SW_DNS_RESOLV_CONF;
 
     // get system uname
-    uname(&SwooleG.uname);
+    sw_uname(&SwooleG.uname);
     // random seed
+#ifdef _WIN32
+    srand((unsigned int) time(nullptr));
+#else
     srandom(time(nullptr));
+#endif
 
     if (!SwooleG.logger) {
         SwooleG.logger = new Logger();
@@ -185,16 +149,18 @@ void swoole_init() {
     SwooleG.memory_pool = new swoole::GlobalMemory(SW_GLOBAL_MEMORY_PAGESIZE, true);
     SwooleG.max_sockets = SW_MAX_SOCKETS_DEFAULT;
     rlimit rlmt;
-    if (getrlimit(RLIMIT_NOFILE, &rlmt) < 0) {
+    if (sw_getrlimit(RLIMIT_NOFILE, &rlmt) < 0) {
         swoole_sys_warning("getrlimit() failed");
     } else {
         SwooleG.max_sockets = SW_MAX((uint32_t) rlmt.rlim_cur, SW_MAX_SOCKETS_DEFAULT);
         SwooleG.max_sockets = SW_MIN((uint32_t) rlmt.rlim_cur, SW_SESSION_LIST_SIZE);
     }
 
-    if (!swoole_set_task_tmpdir(SW_TASK_TMP_DIR)) {
-        exit(4);
-    }
+#ifdef _WIN32
+    SwooleG.task_tmpfile = SW_TASK_TMP_DIR "\\" SW_TASK_TMP_FILE;
+#else
+    SwooleG.task_tmpfile = SW_TASK_TMP_DIR "/" SW_TASK_TMP_FILE;
+#endif
 
     // init signalfd
 #ifdef HAVE_SIGNALFD
@@ -208,9 +174,9 @@ void swoole_init() {
 
 SW_EXTERN_C_BEGIN
 
-SW_API int swoole_add_hook(enum swGlobalHookType type, swHookFunc func, int push_back) {
+SW_API void swoole_add_hook(enum swGlobalHookType type, swHookFunc func, int push_back) {
     assert(type <= SW_GLOBAL_HOOK_END);
-    return swoole::hook_add(SwooleG.hooks, type, func, push_back);
+    swoole::hook_add(SwooleG.hooks, type, func, push_back);
 }
 
 SW_API void swoole_call_hook(enum swGlobalHookType type, void *arg) {
@@ -250,11 +216,9 @@ void swoole_clean() {
 
     if (SwooleG.logger) {
         SwooleG.logger->close();
-        delete SwooleG.logger;
     }
-    if (SwooleG.memory_pool != nullptr) {
-        delete SwooleG.memory_pool;
-    }
+    delete SwooleG.logger;
+    delete SwooleG.memory_pool;
     SwooleG = {};
 }
 
@@ -295,17 +259,41 @@ SW_API void swoole_set_print_backtrace_on_error(bool enable) {
 }
 
 bool swoole_set_task_tmpdir(const std::string &dir) {
+#ifdef SW_THREAD
+    std::unique_lock<std::mutex> _lock(sw_thread_lock);
+#endif
+
+#ifdef _WIN32
+    // On Windows, an absolute path can be:
+    // 1. Drive letter path: "C:\..." or "C:/..."
+    // 2. UNC path: "\\server\share\..."
+    bool is_absolute = false;
+    if (dir.length() >= 2 && ((dir[0] >= 'A' && dir[0] <= 'Z') || (dir[0] >= 'a' && dir[0] <= 'z')) && dir[1] == ':') {
+        is_absolute = true;
+    } else if (dir.length() >= 2 && dir[0] == '\\' && dir[1] == '\\') {
+        is_absolute = true;
+    }
+    if (!is_absolute) {
+        swoole_warning("wrong absolute path '%s'", dir.c_str());
+        return false;
+    }
+#else
     if (dir.at(0) != '/') {
         swoole_warning("wrong absolute path '%s'", dir.c_str());
         return false;
     }
+#endif
 
-    if (access(dir.c_str(), R_OK) < 0 && !swoole_mkdir_recursive(dir)) {
+    if (sw_access(dir.c_str(), R_OK) < 0 && !swoole_mkdir_recursive(dir)) {
         swoole_warning("create task tmp dir('%s') failed", dir.c_str());
         return false;
     }
 
+#ifdef _WIN32
+    sw_tg_buffer()->format("%s\\" SW_TASK_TMP_FILE, dir.c_str());
+#else
     sw_tg_buffer()->format("%s/" SW_TASK_TMP_FILE, dir.c_str());
+#endif
     SwooleG.task_tmpfile = sw_tg_buffer()->to_std_string();
 
     if (SwooleG.task_tmpfile.length() >= SW_TASK_TMP_PATH_SIZE) {
@@ -320,11 +308,12 @@ const std::string &swoole_get_task_tmpdir() {
     return SwooleG.task_tmpfile;
 }
 
+#ifndef _WIN32
 pid_t swoole_fork_exec(const std::function<void(void)> &fn) {
     pid_t pid = fork();
     switch (pid) {
     case -1:
-        return false;
+        return -1;
     case 0:
         fn();
         exit(0);
@@ -344,11 +333,22 @@ pid_t swoole_fork(int flags) {
             swoole_fatal_error(SW_ERROR_OPERATION_NOT_SUPPORT, "can not fork after using async-threads");
         }
     }
+
     if (flags & SW_FORK_PRECHECK) {
         return 0;
     }
 
-    pid_t pid = fork();
+    pid_t pid;
+    while (true) {
+        pid = fork();
+        if (pid < 0) {
+            swoole_sys_warning("fork() failed");
+            sleep(1);
+        } else {
+            break;
+        }
+    }
+
     if (pid == 0) {
         if (flags & SW_FORK_DAEMON) {
             return pid;
@@ -375,9 +375,7 @@ pid_t swoole_fork(int flags) {
         } else {
             sw_logger()->close();
         }
-        // reset signal handler
         swoole_signal_clear();
-
         if (swoole_isset_hook(SW_GLOBAL_HOOK_AFTER_FORK)) {
             swoole_call_hook(SW_GLOBAL_HOOK_AFTER_FORK, nullptr);
         }
@@ -385,6 +383,7 @@ pid_t swoole_fork(int flags) {
 
     return pid;
 }
+#endif  // _WIN32
 
 bool swoole_is_main_thread() {
     return SwooleTG.main_thread;
@@ -420,21 +419,19 @@ void swoole_dump_ascii(const char *data, size_t size) {
     printf("\n");
 }
 
-void swoole_dump_bin(const char *data, char type, size_t size) {
-    int i;
+void swoole_dump_bin(const uchar *data, char type, size_t size) {
     int type_size = swoole_type_size(type);
     if (type_size <= 0) {
         return;
     }
     int n = size / type_size;
-
-    for (i = 0; i < n; i++) {
+    for (int i = 0; i < n; i++) {
         printf("%ld,", (long) swoole_unpack(type, data + type_size * i));
     }
     printf("\n");
 }
 
-void swoole_dump_hex(const char *data, size_t outlen) {
+void swoole_dump_hex(const uchar *data, size_t outlen) {
     for (size_t i = 0; i < outlen; ++i) {
         if ((i & 0x0fu) == 0) {
             printf("%08zX: ", i);
@@ -452,7 +449,7 @@ void swoole_dump_hex(const char *data, size_t outlen) {
  */
 bool swoole_mkdir_recursive(const std::string &dir) {
     char tmp[PATH_MAX];
-    size_t i, len = dir.length();
+    size_t len = dir.length();
 
     // PATH_MAX limit includes string trailing null character
     if (len + 1 > PATH_MAX) {
@@ -464,21 +461,39 @@ bool swoole_mkdir_recursive(const std::string &dir) {
     }
     swoole_strlcpy(tmp, dir.c_str(), PATH_MAX);
 
+#ifdef _WIN32
+    if (dir[len - 1] != '/' && dir[len - 1] != '\\') {
+        strcat(tmp, "\\");
+    }
+#else
     if (dir[len - 1] != '/') {
         strcat(tmp, "/");
     }
+#endif
 
     len = strlen(tmp);
-    for (i = 1; i < len; i++) {
+    for (size_t i = 1; i < len; i++) {
+#ifdef _WIN32
+        if (tmp[i] == '/' || tmp[i] == '\\') {
+#else
         if (tmp[i] == '/') {
+#endif
             tmp[i] = 0;
-            if (access(tmp, R_OK) != 0) {
+            if (sw_access(tmp, R_OK) != 0) {
+#ifdef _WIN32
+                if (mkdir(tmp) == -1) {
+#else
                 if (mkdir(tmp, 0755) == -1) {
+#endif
                     swoole_sys_warning("mkdir('%s') failed", tmp);
                     return false;
                 }
             }
+#ifdef _WIN32
+            tmp[i] = '\\';
+#else
             tmp[i] = '/';
+#endif
         }
     }
 
@@ -515,9 +530,9 @@ char *swoole_dec2hex(ulong_t value, int base) {
 
     static char digits[] = "0123456789abcdefghijklmnopqrstuvwxyz";
     char buf[(sizeof(ulong_t) << 3) + 1];
-    char *ptr, *end;
+    char *ptr;
 
-    end = ptr = buf + sizeof(buf) - 1;
+    char *end = ptr = buf + sizeof(buf) - 1;
     *ptr = '\0';
 
     do {
@@ -559,16 +574,10 @@ ulong_t swoole_hex2dec(const char *hex, size_t *parsed_bytes) {
 #define RAND_MAX 2147483647
 #endif
 
-int swoole_rand(int min, int max) {
-    assert(max > min);
-    int _rand = rand();
-    _rand = min + (int) ((double) ((double) (max) - (min) + 1.0) * ((_rand) / ((RAND_MAX) + 1.0)));
-    return _rand;
-}
-
 int swoole_system_random(int min, int max) {
     static int dev_random_fd = -1;
     unsigned random_value;
+    unsigned range = max - min + 1;
 
     assert(max > min);
 
@@ -582,11 +591,16 @@ int swoole_system_random(int min, int max) {
     auto next_random_byte = (char *) &random_value;
     constexpr int bytes_to_read = sizeof(random_value);
 
-    if (read(dev_random_fd, next_random_byte, bytes_to_read) < bytes_to_read) {
-        swoole_sys_warning("read() from /dev/urandom failed");
-        return SW_ERR;
-    }
-    return min + (random_value % (max - min + 1));
+    // rejection sampling to avoid modulo bias
+    unsigned limit = UINT_MAX - UINT_MAX % range;
+    do {
+        if (read(dev_random_fd, next_random_byte, bytes_to_read) < bytes_to_read) {
+            swoole_sys_warning("read() from /dev/urandom failed");
+            return SW_ERR;
+        }
+    } while (random_value >= limit);
+
+    return min + (random_value % range);
 }
 
 void swoole_redirect_stdout(int new_fd) {
@@ -646,16 +660,12 @@ int swoole_version_compare(const char *version1, const char *version2) {
 uint32_t swoole_common_divisor(uint32_t u, uint32_t v) {
     assert(u > 0);
     assert(v > 0);
-    uint32_t t;
-    while (u > 0) {
-        if (u < v) {
-            t = u;
-            u = v;
-            v = t;
-        }
-        u = u - v;
+    while (v != 0) {
+        uint32_t t = u % v;
+        u = v;
+        v = t;
     }
-    return v;
+    return u;
 }
 
 /**
@@ -715,13 +725,33 @@ int sw_printf(const char *format, ...) {
     return retval;
 }
 
+bool sw_wait_for(const std::function<bool(void)> &fn, int timeout_ms) {
+    if (timeout_ms < 0) {
+        timeout_ms = INT_MAX;
+    }
+    int sleep_msec = 1;
+    while (timeout_ms >= 0) {
+        if (fn()) {
+            return true;
+        }
+        sw_usleep(sleep_msec * 1000);
+        sleep_msec *= 2;
+        // Align the time so that the timeout is consistent with the user settings
+        if (timeout_ms > 0 && timeout_ms - sleep_msec < 0) {
+            sleep_msec = timeout_ms;
+            timeout_ms = 0;
+        } else {
+            timeout_ms -= sleep_msec;
+        }
+    }
+    return false;
+}
+
 int swoole_itoa(char *buf, long value) {
     long i = 0, j;
-    long sign_mask;
-    unsigned long nn;
 
-    sign_mask = value >> (sizeof(long) * 8 - 1);
-    nn = (value + sign_mask) ^ sign_mask;
+    long sign_mask = value >> (sizeof(long) * 8 - 1);
+    unsigned long nn = (value + sign_mask) ^ sign_mask;
     do {
         buf[i++] = nn % 10 + '0';
     } while (nn /= 10);
@@ -731,10 +761,9 @@ int swoole_itoa(char *buf, long value) {
     buf[i] = '\0';
 
     int s_len = i;
-    char swap;
 
     for (i = 0, j = s_len - 1; i < j; ++i, --j) {
-        swap = buf[i];
+        char swap = buf[i];
         buf[i] = buf[j];
         buf[j] = swap;
     }
@@ -742,6 +771,7 @@ int swoole_itoa(char *buf, long value) {
     return s_len;
 }
 
+#ifndef _WIN32
 int swoole_shell_exec(const char *command, pid_t *pid, bool get_error_stream) {
     pid_t child_pid;
     int fds[2];
@@ -784,6 +814,21 @@ int swoole_shell_exec(const char *command, pid_t *pid, bool get_error_stream) {
     }
     return fds[SW_PIPE_READ];
 }
+#else
+int swoole_shell_exec(const char *command, pid_t *pid, bool get_error_stream) {
+    // Windows implementation using _popen
+    (void) get_error_stream;
+    if (!command || !pid) {
+        return SW_ERR;
+    }
+    FILE *fp = _popen(command, "r");
+    if (!fp) {
+        return SW_ERR;
+    }
+    *pid = (pid_t) _getpid();  // approximate; Windows doesn't have fork
+    return fileno(fp);
+}
+#endif
 
 char *swoole_string_format(size_t n, const char *format, ...) {
     char *buf = (char *) sw_malloc(n);
@@ -791,11 +836,10 @@ char *swoole_string_format(size_t n, const char *format, ...) {
         return nullptr;
     }
 
-    int ret;
-    va_list va_list;
-    va_start(va_list, format);
-    ret = vsnprintf(buf, n, format, va_list);
-    va_end(va_list);
+    va_list ap;
+    va_start(ap, format);
+    int ret = vsnprintf(buf, n, format, ap);
+    va_end(ap);
     if (ret >= 0) {
         return buf;
     }
@@ -825,30 +869,23 @@ void swoole_random_string(std::string &str, size_t len) {
 }
 
 uint64_t swoole_random_int() {
-    static std::random_device rd;
-    static std::mt19937_64 gen(rd());
-    static std::uniform_int_distribution<uint64_t> dis(0, UINT64_MAX);
-    return dis(gen);
+    static thread_local std::random_device rd;
+    static thread_local std::mt19937_64 gen(rd());
+    static thread_local std::uniform_int_distribution<uint64_t> dis;
+    std::uniform_int_distribution<uint64_t>::param_type params(0, UINT64_MAX);
+    return dis(gen, params);
 }
 
-size_t swoole_random_bytes(char *buf, size_t size) {
-    size_t read_bytes = 0;
-    ssize_t n;
+int swoole_rand(int min, int max) {
+    static thread_local std::random_device rd;
+    static thread_local std::mt19937 gen(rd());
+    static thread_local std::uniform_int_distribution<int> dis;
+    std::uniform_int_distribution<int>::param_type params(min, max);
+    return dis(gen, params);
+}
 
-    while (read_bytes < size) {
-        size_t amount_to_read = size - read_bytes;
-        n = getrandom(buf + read_bytes, amount_to_read, 0);
-        if (n == -1) {
-            if (errno == EINTR || errno == EAGAIN) {
-                continue;
-            } else {
-                break;
-            }
-        }
-        read_bytes += (size_t) n;
-    }
-
-    return read_bytes;
+int swoole_rand() {
+    return swoole_rand(0, INT_MAX);
 }
 
 bool swoole_get_env(const char *name, int *value) {
@@ -875,12 +912,12 @@ int swoole_get_systemd_listen_fds() {
 #ifdef HAVE_BOOST_STACKTRACE
 #include <boost/stacktrace.hpp>
 #include <iostream>
-void swoole_print_backtrace(void) {
+void swoole_print_backtrace() {
     std::cout << boost::stacktrace::stacktrace();
 }
-#elif defined(HAVE_EXECINFO)
+#elif defined(HAVE_EXECINFO) && !defined(__ANDROID__)
 #include <execinfo.h>
-void swoole_print_backtrace(void) {
+void swoole_print_backtrace() {
     int size = 16;
     void *array[16];
     int stack_num = backtrace(array, size);
@@ -893,12 +930,15 @@ void swoole_print_backtrace(void) {
     free(stacktrace);
 }
 #else
-void swoole_print_backtrace(void) {}
+void swoole_print_backtrace() {}
 #endif
 
-void swoole_print_backtrace_on_error(void) {
+void swoole_print_backtrace_on_error() {
     if (SwooleG.print_backtrace_on_error) {
         swoole_print_backtrace();
+        if (SwooleG.print_backtrace) {
+            SwooleG.print_backtrace();
+        }
     }
 }
 
@@ -914,7 +954,7 @@ static void swoole_fatal_error_impl(int code, const char *format, ...) {
     swoole_exit(1);
 }
 
-void swoole_exit(int __status) {
+void swoole_exit(int _status) {
 #ifdef SW_THREAD
     /**
      * If multiple threads call exit simultaneously, it can result in a crash.
@@ -922,7 +962,7 @@ void swoole_exit(int __status) {
      */
     std::unique_lock<std::mutex> _lock(sw_thread_lock);
 #endif
-    exit(__status);
+    exit(_status);
 }
 
 namespace swoole {
@@ -969,7 +1009,7 @@ std::string dirname(const std::string &file) {
     return file.substr(0, index);
 }
 
-int hook_add(void **hooks, int type, const Callback &func, int push_back) {
+void hook_add(void **hooks, int type, const Callback &func, int push_back) {
     if (hooks[type] == nullptr) {
         hooks[type] = new std::list<Callback>;
     }
@@ -980,8 +1020,6 @@ int hook_add(void **hooks, int type, const Callback &func, int push_back) {
     } else {
         l->push_front(func);
     }
-
-    return SW_OK;
 }
 
 void hook_call(void **hooks, int type, void *arg) {
@@ -1008,8 +1046,7 @@ std::string intersection(const std::vector<std::string> &vec1, std::set<std::str
 }
 
 double microtime() {
-    timeval t;
-    gettimeofday(&t, nullptr);
-    return (double) t.tv_sec + ((double) t.tv_usec / 1000000);
+    using namespace std::chrono;
+    return duration_cast<duration<double>>(system_clock::now().time_since_epoch()).count();
 }
 };  // namespace swoole

@@ -17,19 +17,21 @@
 
 #pragma once
 
-#include "swoole.h"
-
-#include <csignal>
-#include <unordered_map>
-#include <unordered_set>
-#include <queue>
-
 #include "swoole_signal.h"
 #include "swoole_lock.h"
 #include "swoole_pipe.h"
 #include "swoole_channel.h"
 #include "swoole_msg_queue.h"
 #include "swoole_message_bus.h"
+
+#ifndef _WIN32
+#include <sys/wait.h>
+#endif
+
+#include <csignal>
+#include <unordered_map>
+#include <unordered_set>
+#include <queue>
 
 enum swWorkerStatus {
     SW_WORKER_BUSY = 1,
@@ -48,9 +50,21 @@ enum swWorkerType {
 
 enum swIPCMode {
     SW_IPC_NONE = 0,
+#ifndef _WIN32
     SW_IPC_UNIXSOCK = 1,
     SW_IPC_MSGQUEUE = 2,
+#endif
     SW_IPC_SOCKET = 3,
+};
+
+enum swWorkerMessageType {
+    SW_WORKER_MESSAGE_STOP = 1,
+};
+
+enum swProtocolType {
+    SW_PROTOCOL_TASK = 1,
+    SW_PROTOCOL_STREAM,
+    SW_PROTOCOL_MESSAGE,
 };
 
 SW_API swoole::WorkerId swoole_get_worker_id();
@@ -62,16 +76,6 @@ SW_API void swoole_set_worker_type(int type);
 SW_API char swoole_get_worker_symbol();
 
 namespace swoole {
-enum WorkerMessageType {
-    SW_WORKER_MESSAGE_STOP = 1,
-};
-
-enum ProtocolType {
-    SW_PROTOCOL_TASK = 1,
-    SW_PROTOCOL_STREAM,
-    SW_PROTOCOL_MESSAGE,
-};
-
 struct WorkerStopMessage {
     pid_t pid;
     uint16_t worker_id;
@@ -107,13 +111,13 @@ class ExitStatus {
 
 static inline ExitStatus wait_process() {
     int status = 0;
-    pid_t pid = ::wait(&status);
+    pid_t pid = ::sw_wait(&status);
     return {pid, status};
 }
 
 static inline ExitStatus wait_process(pid_t _pid, int options) {
     int status = 0;
-    pid_t pid = ::waitpid(_pid, &status, options);
+    pid_t pid = ::sw_waitpid(_pid, &status, options);
     return {pid, status};
 }
 
@@ -146,7 +150,9 @@ struct Worker {
     pid_t pid;
     WorkerId id;
     ProcessPool *pool;
+#ifndef _WIN32
     MsgQueue *queue;
+#endif
     bool shared;
 
     bool redirect_stdout;
@@ -170,7 +176,9 @@ struct Worker {
     size_t coroutine_num;
 
     Mutex *lock;
+#ifndef _WIN32
     UnixSocket *pipe_object;
+#endif
 
     network::Socket *pipe_master;
     network::Socket *pipe_worker;
@@ -181,8 +189,7 @@ struct Worker {
     ssize_t send_pipe_message(const void *buf, size_t n, int flags) const;
     bool has_exceeded_max_request() const;
     void set_max_request(uint32_t max_request, uint32_t max_request_grace);
-    static void set_isolation(const std::string &group_, const std::string &user_, const std::string &chroot_);
-    void report_error(const ExitStatus &exit_status);
+    void report_error(const ExitStatus &exit_status) const;
     /**
      * Init global state for worker process.
      * Must be called after the process is spawned and before the main loop is executed.
@@ -249,6 +256,7 @@ struct ReloadTask {
     void add_workers(Worker *list, size_t n);
     void add_timeout_killer(int timeout);
     bool remove(pid_t pid);
+    void clear_queue();
 };
 
 struct ProcessPool {
@@ -256,11 +264,13 @@ struct ProcessPool {
     bool reload_init;
     bool read_message;
     bool started;
+#ifndef _WIN32
     bool schedule_by_sysvmsg;
+#endif
     bool async;
 
     uint8_t ipc_mode;
-    ProtocolType protocol_type_;
+    swProtocolType protocol_type_;
     pid_t master_pid;
     uint32_t max_wait_time;
     uint64_t reload_count;
@@ -279,7 +289,9 @@ struct ProcessPool {
     /**
      * use message queue IPC
      */
+#ifndef _WIN32
     uint8_t use_msgqueue;
+#endif
 
     /**
      * use stream socket IPC
@@ -292,7 +304,9 @@ struct ProcessPool {
     /**
      * message queue key
      */
+#ifndef _WIN32
     key_t msgqueue_key;
+#endif
 
     uint32_t worker_num;
     uint32_t max_request;
@@ -321,17 +335,24 @@ struct ProcessPool {
     sw_atomic_t round_id;
 
     Worker *workers;
+#ifndef _WIN32
     std::vector<std::shared_ptr<UnixSocket>> *pipes;
-    std::unordered_map<pid_t, Worker *> *map_;
     MsgQueue *queue;
+#endif
+    std::unordered_map<pid_t, Worker *> *map_;
     StreamInfo *stream_info_;
     Channel *message_box = nullptr;
     MessageBus *message_bus = nullptr;
+    sw_atomic_long_t *message_bus_msg_id = nullptr;
     ReloadTask *reload_task = nullptr;
 
     void *ptr;
 
-    Worker *get_worker(int worker_id) const {
+    bool is_worker_id_valid(WorkerId worker_id) const {
+        return worker_id >= start_id && worker_id < (uint64_t) start_id + worker_num;
+    }
+
+    Worker *get_worker(WorkerId worker_id) const {
         return &(workers[worker_id - start_id]);
     }
 
@@ -369,9 +390,9 @@ struct ProcessPool {
      * SW_PROTOCOL_MESSAGE
      * ==================================================================
      * When sending the `EventData` structure, the message can be split into multiple transmissions.
-     * When sending data in multiple parts, you must set a unique info.msg_id.
-     * For the first slice, set the info.flags with the SW_EVENT_DATA_CHUNK | SW_EVENT_DATA_BEGIN flag,
-     * and for the last slice, set the info.flags with the SW_EVENT_DATA_CHUNK | SW_EVENT_DATA_END flag.
+     * When sending data in multiple parts, you must set a unique `info.msg_id`.
+     * For the first slice, set the `info.flags` with the SW_EVENT_DATA_CHUNK | SW_EVENT_DATA_BEGIN flag,
+     * and for the last slice, set the `info.flags` with the SW_EVENT_DATA_CHUNK | SW_EVENT_DATA_END flag.
      * The receiving end will place the data into a memory cache table, merge the data,
      * and only execute the onMessage callback once the complete message has been received.
      *
@@ -390,29 +411,33 @@ struct ProcessPool {
      *  Please note that sufficient memory space must be allocated for the payload,
      *  for example, `payload = malloc(payload_len)`.
      */
-    void set_protocol(ProtocolType _protocol_type);
+    void set_protocol(swProtocolType _protocol_type);
     void set_type(int _type);
     void set_start_id(int _start_id);
     void set_max_request(uint32_t _max_request, uint32_t _max_request_grace);
     bool detach();
+#ifndef _WIN32
     int wait();
+#endif
     int start_check();
     int start();
     bool shutdown();
     bool reload();
     void reopen_logger();
 
-    void rigger_read_message_event() {
+    void trigger_read_message_event() {
         read_message = true;
     }
 
+#ifndef _WIN32
     pid_t spawn(Worker *worker);
+#endif
     void stop(Worker *worker);
     void kill_all_workers(int signo = SIGKILL);
     swResultCode dispatch(EventData *data, int *worker_id);
     int response(const char *data, uint32_t length) const;
     swResultCode dispatch_sync(EventData *data, int *dst_worker_id);
-    swResultCode dispatch_sync(const char *data, uint32_t len);
+    swResultCode dispatch_sync(const char *data, uint32_t len) const;
     void add_worker(Worker *worker) const;
     bool del_worker(const Worker *worker) const;
     Worker *get_worker_by_pid(pid_t pid) const;
@@ -420,14 +445,14 @@ struct ProcessPool {
     int create(uint32_t worker_num, key_t msgqueue_key = 0, swIPCMode ipc_mode = SW_IPC_NONE);
     int create_message_box(size_t memory_size);
     int create_message_bus();
-    int push_message(uint8_t type, const void *data, size_t length) const;
+    int push_message(uint8_t _type, const void *data, size_t length) const;
     int push_message(const EventData *msg) const;
     bool send_message(WorkerId worker_id, const char *message, size_t l_message) const;
-    int pop_message(void *data, size_t size);
+    int pop_message(void *data, size_t size) const;
     int listen(const char *socket_file, int backlog) const;
     int listen(const char *host, int port, int backlog) const;
     int schedule();
-    bool is_worker_running(Worker *worker);
+    bool is_worker_running(Worker *worker) const;
 
   private:
     static int recv_packet(Reactor *reactor, Event *event);
@@ -436,7 +461,7 @@ struct ProcessPool {
     static int run_with_stream_protocol(ProcessPool *pool, Worker *worker);
     static int run_with_message_protocol(ProcessPool *pool, Worker *worker);
     static int run_async(ProcessPool *pool, Worker *worker);
-    void at_worker_enter(Worker *worker);
+    void at_worker_enter(Worker *worker) const;
     void at_worker_exit(Worker *worker);
 
     bool wait_detached_worker(std::unordered_set<pid_t> &detached_workers, pid_t pid);
@@ -444,10 +469,8 @@ struct ProcessPool {
 };  // namespace swoole
 
 static sw_inline int swoole_kill(pid_t _pid, int _sig) {
-    return kill(_pid, _sig);
+    return sw_kill(_pid, _sig);
 }
-
-typedef swoole::ProtocolType swProtocolType;
 
 extern SW_THREAD_LOCAL swoole::WorkerGlobal SwooleWG;
 

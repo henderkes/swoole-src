@@ -16,10 +16,15 @@
 
 #pragma once
 
-#include <stddef.h>
-#include <stdint.h>
+#include <cstddef>
+#include <cstdint>
 #include <string>
-#include <unistd.h>
+
+#if defined(_WIN32) && !defined(__MINGW32__)
+#include "swoole_win32.h"
+#else
+#include "swoole_posix.h"
+#endif
 
 #define SW_LOG_BUFFER_SIZE (SW_ERROR_MSG_SIZE + 256)
 #define SW_LOG_DATE_STRLEN 128
@@ -56,7 +61,7 @@ class Logger {
     int log_level = SW_LOG_INFO;
     bool date_with_microseconds = false;
     std::string date_format = SW_LOG_DEFAULT_DATE_FORMAT;
-    std::string log_file = "";
+    std::string log_file;
     std::string log_real_file;
     std::mutex lock;
     int log_rotation = SW_LOG_ROTATION_SINGLE;
@@ -72,18 +77,18 @@ class Logger {
      * other functions must be used in a single-threaded environment.
      */
     void put(int level, const char *content, size_t length);
-    void close(void);
+    void close();
     void reset();
     void set_level(int lv);
-    int get_level();
+    int get_level() const;
     bool set_date_format(const char *format);
     void set_rotation(int rotation);
     const char *get_real_file();
-    const char *get_file();
+    const char *get_file() const;
     bool is_opened() const;
     bool redirect_stdout_and_stderr(bool enable);
     void set_date_with_microseconds(bool enable);
-    std::string gen_real_file(const std::string &file);
+    std::string gen_real_file(const std::string &file) const;
     static std::string get_pretty_name(const std::string &prettyFunction, bool strip = true);
 
     void display_backtrace() {
@@ -148,7 +153,7 @@ swoole::Logger *sw_logger();
 
 #define swoole_error(str, ...)                                                                                         \
     do {                                                                                                               \
-        size_t _sw_error_len = sw_snprintf(sw_error, SW_ERROR_MSG_SIZE, str, ##__VA_ARGS__);                           \
+        size_t _sw_error_len = sw_snprintf(sw_error, SW_ERROR_MSG_SIZE, "%s(): " str, __SW_FUNC__, ##__VA_ARGS__);     \
         sw_logger()->put(SW_LOG_ERROR, sw_error, _sw_error_len);                                                       \
         swoole_exit(1);                                                                                                \
     } while (0)
@@ -208,7 +213,7 @@ swoole::Logger *sw_logger();
 #define swoole_hex_dump(data, length)
 #endif
 
-enum swTraceWhat : long {
+enum swTraceWhat : long long {
     /**
      * Server
      */
@@ -250,16 +255,18 @@ enum swTraceWhat : long {
     SW_TRACE_CARES = 1u << 30,
 
     SW_TRACE_ZLIB = 1u << 31,
-    SW_TRACE_CO_PGSQL = 1ul << 32,
-    SW_TRACE_CO_ODBC = 1ul << 33,
-    SW_TRACE_CO_ORACLE = 1ul << 34,
-    SW_TRACE_CO_SQLITE = 1ul << 35,
+    SW_TRACE_CO_PGSQL = 1ull << 32,
+    SW_TRACE_CO_ODBC = 1ull << 33,
+    SW_TRACE_CO_ORACLE = 1ull << 34,
+    SW_TRACE_CO_SQLITE = 1ull << 35,
+    SW_TRACE_CO_FIREBIRD = 1ull << 36,
+    SW_TRACE_CO_SSH2 = 1ull << 37,
     /**
      * Thread
      */
-    SW_TRACE_THREAD = 1ul << 36,
+    SW_TRACE_THREAD = 1ull << 40,
 
-    SW_TRACE_ALL = 0x7fffffffffffffff
+    SW_TRACE_ALL = 0x7fffffffffffffffULL
 };
 
 #ifdef SW_LOG_TRACE_OPEN

@@ -16,7 +16,6 @@
 
 #pragma once
 
-#include "swoole.h"
 #include "swoole_memory.h"
 #include "swoole_lock.h"
 
@@ -29,6 +28,11 @@
 #define SW_TABLE_FORCE_UNLOCK_TIME 2000  // milliseconds
 #define SW_TABLE_USE_PHP_HASH
 #define SW_TABLE_MAX_ROW_SIZE 0x80000000
+
+enum TableFlag {
+    SW_TABLE_FLAG_NEW_ROW = 1,
+    SW_TABLE_FLAG_CONFLICT = 1u << 1,
+};
 
 namespace swoole {
 typedef uint32_t TableStringLength;
@@ -64,10 +68,10 @@ struct TableRow {
         sw_memset_zero((char *) &lock_pid, sizeof(TableRow) - offsetof(TableRow, lock_pid));
     }
 
-    void set_value(TableColumn *col, void *value, size_t vlen);
-    void get_value(TableColumn *col, double *dval);
-    void get_value(TableColumn *col, long *lval);
-    void get_value(TableColumn *col, char **strval, TableStringLength *strlen);
+    void set_value(const TableColumn *col, const void *value, size_t vlen);
+    void get_value(const TableColumn *col, double *dval) const;
+    void get_value(const TableColumn *col, long *lval) const;
+    void get_value(const TableColumn *col, char **strval, TableStringLength *strlen);
 };
 
 struct TableIterator {
@@ -91,11 +95,6 @@ struct TableIterator {
     }
 };
 
-enum TableFlag {
-    SW_TABLE_FLAG_NEW_ROW = 1,
-    SW_TABLE_FLAG_CONFLICT = 1u << 1,
-};
-
 struct TableColumn {
     enum Type {
         TYPE_INT = 1,
@@ -110,7 +109,7 @@ struct TableColumn {
 
     TableColumn(const std::string &_name, Type _type, size_t _size);
 
-    void clear(TableRow *row);
+    void clear(TableRow *row) const;
 };
 
 class Table {
@@ -151,16 +150,16 @@ class Table {
     static Table *make(uint32_t rows_size, float conflict_proportion);
     size_t calc_memory_size() const;
     size_t get_memory_size() const;
-    uint32_t get_available_slice_num();
-    uint32_t get_total_slice_num();
+    uint32_t get_available_slice_num() const;
+    uint32_t get_total_slice_num() const;
     bool create();
     bool add_column(const std::string &name, enum TableColumn::Type type, size_t size);
-    TableColumn *get_column(const std::string &key);
-    TableRow *set(const char *key, uint16_t keylen, TableRow **rowlock, int *out_flags);
-    TableRow *get(const char *key, uint16_t keylen, TableRow **rowlock);
-    bool exists(const char *key, uint16_t keylen);
-    bool del(const char *key, uint16_t keylen);
-    void forward();
+    TableColumn *get_column(const std::string &key) const;
+    TableRow *set(const char *key, size_t keylen, TableRow **rowlock, int *out_flags);
+    TableRow *get(const char *key, size_t keylen, TableRow **rowlock) const;
+    bool exists(const char *key, size_t keylen) const;
+    bool del(const char *key, size_t keylen);
+    void forward() const;
     // release shared memory
     void destroy();
 
@@ -197,7 +196,7 @@ class Table {
         return row_num;
     }
 
-    bool exists(const std::string &key) {
+    bool exists(const std::string &key) const {
         return exists(key.c_str(), key.length());
     }
 
@@ -218,7 +217,7 @@ class Table {
     }
 
   private:
-    TableRow *hash(const char *key, int keylen) const {
+    TableRow *hash(const char *key, size_t keylen) const {
         uint64_t hashv = hash_func(key, keylen);
         uint64_t index = hashv & mask;
         assert(index < size);
@@ -232,25 +231,23 @@ class Table {
         return new_row;
     }
 
-    void free_row(TableRow *tmp) {
+    void free_row(TableRow *tmp) const {
         lock();
         tmp->clear();
         pool->free(tmp);
         unlock();
     }
 
-    static void check_key_length(uint16_t *keylen) {
-        if (*keylen >= SW_TABLE_KEY_SIZE) {
-            *keylen = SW_TABLE_KEY_SIZE - 1;
-        }
+    static bool is_valid_key_length(size_t keylen) {
+        return keylen > 0 && keylen < SW_TABLE_KEY_SIZE;
     }
 
-    void init_row(TableRow *new_row, const char *key, int keylen) {
+    void init_row(TableRow *new_row, const char *key, size_t keylen) {
         sw_memset_zero(reinterpret_cast<char *>(new_row) + offsetof(TableRow, active),
                        sizeof(TableRow) - offsetof(TableRow, active));
         memcpy(new_row->key, key, keylen);
         new_row->key[keylen] = '\0';
-        new_row->key_len = keylen;
+        new_row->key_len = static_cast<uint8_t>(keylen);
         new_row->active = 1;
         sw_atomic_fetch_add(&(row_num), 1);
     }

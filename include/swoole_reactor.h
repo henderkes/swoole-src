@@ -17,7 +17,6 @@
 
 #pragma once
 
-#include "swoole.h"
 #include "swoole_socket.h"
 
 #include <list>
@@ -82,6 +81,7 @@ class Reactor {
         TYPE_EPOLL,
         TYPE_KQUEUE,
         TYPE_POLL,
+        TYPE_IOCP,
     };
 
     enum EndCallback {
@@ -92,6 +92,13 @@ class Reactor {
         PRIORITY_TRY_EXIT,
         PRIORITY_MALLOC_TRIM,
         PRIORITY_WORKER_CALLBACK,
+        PRIORITY_IOCP_WAKEUP,
+        /**
+         * PRIORITY_IOURING_SUBMIT must be the last one, as other callback functions might allocate new SQEs.
+         * It is essential to ensure that the SQE is submitted before the next event loop iteration and before the
+         * epoll_wait() call.
+         */
+        PRIORITY_IOURING_SUBMIT,
     };
 
     enum ExitCondition {
@@ -105,6 +112,7 @@ class Reactor {
         EXIT_CONDITION_USER_BEFORE_DEFAULT,
         EXIT_CONDITION_FORCED_TERMINATION,
         EXIT_CONDITION_IOURING,
+        EXIT_CONDITION_IOCP,
         EXIT_CONDITION_DEFAULT = 999,
         EXIT_CONDITION_USER_AFTER_DEFAULT,
     };
@@ -114,6 +122,7 @@ class Reactor {
     int native_handle = -1;
     uint32_t max_event_num = 0;
 
+    bool ready_ = false;
     bool running = false;
     bool start = false;
     bool once = false;
@@ -164,6 +173,10 @@ class Reactor {
     DeferCallback idle_task;
     DeferCallback future_task;
 
+#ifdef SW_USE_IOURING
+    std::function<void(Reactor *)> iouring_interrupt_handler;
+#endif
+
     ssize_t (*write)(Reactor *reactor, network::Socket *socket, const void *buf, size_t n) = nullptr;
     ssize_t (*writev)(Reactor *reactor, network::Socket *socket, const iovec *iov, size_t iovcnt) = nullptr;
     int (*close)(Reactor *reactor, network::Socket *socket) = nullptr;
@@ -179,9 +192,9 @@ class Reactor {
     ~Reactor();
     bool if_exit();
     void defer(const Callback &cb, void *data = nullptr);
-    void set_end_callback(EndCallback id, const std::function<void(Reactor *)> &fn);
-    void erase_end_callback(EndCallback id);
-    void set_exit_condition(ExitCondition id, const std::function<bool(Reactor *, size_t &)> &fn);
+    void set_end_callback(EndCallback _id, const std::function<void(Reactor *)> &fn);
+    void erase_end_callback(EndCallback _id);
+    void set_exit_condition(ExitCondition _id, const std::function<bool(Reactor *, size_t &)> &fn);
     void set_handler(int fd_type, int event, ReactorHandler handler);
     bool isset_handler(int fd_type, int event) const;
     void add_destroy_callback(const Callback &cb, void *data = nullptr);
@@ -190,15 +203,19 @@ class Reactor {
     void drain_write_buffer(network::Socket *socket);
 
     bool ready() const {
+        return ready_;
+    }
+
+    bool is_running() const {
         return running;
     }
 
-    size_t remove_exit_condition(const ExitCondition id) {
-        return exit_conditions.erase(id);
+    size_t remove_exit_condition(const ExitCondition _id) {
+        return exit_conditions.erase(_id);
     }
 
-    bool isset_exit_condition(const ExitCondition id) {
-        return exit_conditions.find(id) != exit_conditions.end();
+    bool isset_exit_condition(const ExitCondition _id) {
+        return exit_conditions.find(_id) != exit_conditions.end();
     }
 
     int add_event(network::Socket *_socket, EventType event_type) const {

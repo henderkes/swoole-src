@@ -15,9 +15,13 @@
 */
 #include "php_swoole_cxx.h"
 #include "php_swoole_library.h"
+#ifndef _WIN32
 #include "php_swoole_process.h"
+#endif
 #include "php_swoole_thread.h"
+#ifndef _WIN32
 #include "swoole_iouring.h"
+#endif
 
 BEGIN_EXTERN_C()
 #include "zend_exceptions.h"
@@ -25,24 +29,42 @@ BEGIN_EXTERN_C()
 
 #include "ext/pcre/php_pcre.h"
 #include "ext/json/php_json.h"
+#include "php_open_temporary_file.h"
 
 #include "stubs/php_swoole_arginfo.h"
+#ifdef _WIN32
+#include "stubs/php_swoole_event_arginfo.h"
+#endif
 #include "stubs/php_swoole_ex_arginfo.h"
+#include "stubs/php_swoole_tracer_arginfo.h"
 #ifdef SW_STDEXT
 #include "stubs/php_swoole_stdext_arginfo.h"
 #endif
+#ifdef SW_HAVE_SSH2LIB
+#include "stubs/php_swoole_ssh2_arginfo.h"
+#endif
+#ifdef SW_HAVE_FTP
+#include "stubs/php_swoole_ftp_arginfo.h"
+#endif
 END_EXTERN_C()
 
+#include "swoole_coroutine.h"
+#include "swoole_async.h"
 #include "swoole_mime_type.h"
 #include "swoole_server.h"
 #include "swoole_util.h"
 #include "swoole_http2.h"
 
+#include <chrono>
+#include <thread>
+
+#ifndef _WIN32
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <net/if.h>
 #include <ifaddrs.h>
 #include <sys/ioctl.h>
+#endif
 
 #ifdef SW_USE_CURL
 #include <curl/curl.h>
@@ -69,6 +91,11 @@ END_EXTERN_C()
 #include <ares.h>
 #endif
 
+#ifdef SW_USE_PGSQL
+extern void swoole_libpq_version(char *buf, size_t len);
+#endif
+
+using swoole::Coroutine;
 using swoole::Server;
 using swoole::network::Socket;
 #ifdef SW_USE_IOURING
@@ -76,10 +103,6 @@ using swoole::Iouring;
 #endif
 
 ZEND_DECLARE_MODULE_GLOBALS(swoole)
-
-extern sapi_module_struct sapi_module;
-
-static swoole::CallbackManager rshutdown_callbacks;
 
 SW_EXTERN_C_BEGIN
 static PHP_FUNCTION(swoole_version);
@@ -109,6 +132,14 @@ SW_EXTERN_C_END
 #include "php_swoole_stdext.h"
 #endif
 
+#ifdef SW_HAVE_SSH2LIB
+#include "php_swoole_ssh2_def.h"
+#endif
+
+#ifdef SW_HAVE_FTP
+#include "php_swoole_ftp_def.h"
+#endif
+
 // clang-format off
 const zend_function_entry swoole_functions[] = {
     PHP_FE(swoole_version,    arginfo_swoole_version)
@@ -123,9 +154,11 @@ const zend_function_entry swoole_functions[] = {
     PHP_FE(swoole_coroutine_socketpair,  arginfo_swoole_coroutine_socketpair)
     PHP_FE(swoole_test_kernel_coroutine, arginfo_swoole_test_kernel_coroutine)
     /*------other-----*/
+#ifndef _WIN32
     PHP_FE(swoole_client_select,      arginfo_swoole_client_select)
     PHP_FALIAS(swoole_select,         swoole_client_select, arginfo_swoole_client_select)
     PHP_FE(swoole_set_process_name,   arginfo_swoole_set_process_name)
+#endif
     PHP_FE(swoole_get_local_ip,       arginfo_swoole_get_local_ip)
     PHP_FE(swoole_get_local_mac,      arginfo_swoole_get_local_mac)
     PHP_FE(swoole_strerror,           arginfo_swoole_strerror)
@@ -149,9 +182,12 @@ const zend_function_entry swoole_functions[] = {
     // for test
     PHP_FE(swoole_implicit_fn,           arginfo_swoole_implicit_fn)
     // for admin server
+#ifndef _WIN32
     ZEND_FE(swoole_get_objects,          arginfo_swoole_get_objects)
     ZEND_FE(swoole_get_vm_status,        arginfo_swoole_get_vm_status)
     ZEND_FE(swoole_get_object_by_handle, arginfo_swoole_get_object_by_handle)
+#endif
+    // name resolver
     ZEND_FE(swoole_name_resolver_lookup, arginfo_swoole_name_resolver_lookup)
     ZEND_FE(swoole_name_resolver_add,    arginfo_swoole_name_resolver_add)
     ZEND_FE(swoole_name_resolver_remove, arginfo_swoole_name_resolver_remove)
@@ -181,6 +217,90 @@ const zend_function_entry swoole_functions[] = {
     ZEND_FE(swoole_array_replace_str,    arginfo_swoole_array_replace_str)
     ZEND_FE(swoole_array_ireplace_str,   arginfo_swoole_array_ireplace_str)
 #endif
+#ifdef SW_HAVE_SSH2LIB
+	ZEND_FE(ssh2_connect, arginfo_ssh2_connect)
+	ZEND_FE(ssh2_disconnect, arginfo_ssh2_disconnect)
+	ZEND_FE(ssh2_methods_negotiated, arginfo_ssh2_methods_negotiated)
+	ZEND_FE(ssh2_fingerprint, arginfo_ssh2_fingerprint)
+	ZEND_FE(ssh2_auth_none, arginfo_ssh2_auth_none)
+	ZEND_FE(ssh2_auth_password, arginfo_ssh2_auth_password)
+	ZEND_FE(ssh2_auth_pubkey_file, arginfo_ssh2_auth_pubkey_file)
+	ZEND_FE(ssh2_auth_pubkey, arginfo_ssh2_auth_pubkey)
+	ZEND_FE(ssh2_auth_hostbased_file, arginfo_ssh2_auth_hostbased_file)
+	ZEND_FE(ssh2_forward_listen, arginfo_ssh2_forward_listen)
+	ZEND_FE(ssh2_forward_accept, arginfo_ssh2_forward_accept)
+	ZEND_FE(ssh2_shell, arginfo_ssh2_shell)
+	ZEND_FE(ssh2_shell_resize, arginfo_ssh2_shell_resize)
+	ZEND_FE(ssh2_exec, arginfo_ssh2_exec)
+	ZEND_FE(ssh2_tunnel, arginfo_ssh2_tunnel)
+	ZEND_FE(ssh2_scp_recv, arginfo_ssh2_scp_recv)
+	ZEND_FE(ssh2_scp_send, arginfo_ssh2_scp_send)
+	ZEND_FE(ssh2_fetch_stream, arginfo_ssh2_fetch_stream)
+	ZEND_FE(ssh2_send_eof, arginfo_ssh2_send_eof)
+	ZEND_FE(ssh2_sftp, arginfo_ssh2_sftp)
+	ZEND_FE(ssh2_sftp_rename, arginfo_ssh2_sftp_rename)
+	ZEND_FE(ssh2_sftp_unlink, arginfo_ssh2_sftp_unlink)
+	ZEND_FE(ssh2_sftp_mkdir, arginfo_ssh2_sftp_mkdir)
+	ZEND_FE(ssh2_sftp_rmdir, arginfo_ssh2_sftp_rmdir)
+	ZEND_FE(ssh2_sftp_chmod, arginfo_ssh2_sftp_chmod)
+	ZEND_FE(ssh2_sftp_stat, arginfo_ssh2_sftp_stat)
+	ZEND_FE(ssh2_sftp_lstat, arginfo_ssh2_sftp_lstat)
+	ZEND_FE(ssh2_sftp_symlink, arginfo_ssh2_sftp_symlink)
+	ZEND_FE(ssh2_sftp_readlink, arginfo_ssh2_sftp_readlink)
+	ZEND_FE(ssh2_sftp_realpath, arginfo_ssh2_sftp_realpath)
+	ZEND_FE(ssh2_publickey_init, arginfo_ssh2_publickey_init)
+	ZEND_FE(ssh2_publickey_add, arginfo_ssh2_publickey_add)
+	ZEND_FE(ssh2_publickey_remove, arginfo_ssh2_publickey_remove)
+	ZEND_FE(ssh2_publickey_list, arginfo_ssh2_publickey_list)
+	ZEND_FE(ssh2_auth_agent, arginfo_ssh2_auth_agent)
+#endif
+#ifdef SW_HAVE_FTP
+	ZEND_FE(ftp_connect, arginfo_ftp_connect)
+#if defined(SW_HAVE_FTP_SSL)
+	ZEND_FE(ftp_ssl_connect, arginfo_ftp_ssl_connect)
+#endif
+	ZEND_FE(ftp_login, arginfo_ftp_login)
+	ZEND_FE(ftp_pwd, arginfo_ftp_pwd)
+	ZEND_FE(ftp_cdup, arginfo_ftp_cdup)
+	ZEND_FE(ftp_chdir, arginfo_ftp_chdir)
+	ZEND_FE(ftp_exec, arginfo_ftp_exec)
+	ZEND_FE(ftp_raw, arginfo_ftp_raw)
+	ZEND_FE(ftp_mkdir, arginfo_ftp_mkdir)
+	ZEND_FE(ftp_rmdir, arginfo_ftp_rmdir)
+	ZEND_FE(ftp_chmod, arginfo_ftp_chmod)
+	ZEND_FE(ftp_alloc, arginfo_ftp_alloc)
+	ZEND_FE(ftp_nlist, arginfo_ftp_nlist)
+	ZEND_FE(ftp_rawlist, arginfo_ftp_rawlist)
+	ZEND_FE(ftp_mlsd, arginfo_ftp_mlsd)
+	ZEND_FE(ftp_systype, arginfo_ftp_systype)
+	ZEND_FE(ftp_fget, arginfo_ftp_fget)
+	ZEND_FE(ftp_nb_fget, arginfo_ftp_nb_fget)
+	ZEND_FE(ftp_pasv, arginfo_ftp_pasv)
+	ZEND_FE(ftp_get, arginfo_ftp_get)
+	ZEND_FE(ftp_nb_get, arginfo_ftp_nb_get)
+	ZEND_FE(ftp_nb_continue, arginfo_ftp_nb_continue)
+	ZEND_FE(ftp_fput, arginfo_ftp_fput)
+	ZEND_FE(ftp_nb_fput, arginfo_ftp_nb_fput)
+	ZEND_FE(ftp_put, arginfo_ftp_put)
+	ZEND_FE(ftp_append, arginfo_ftp_append)
+	ZEND_FE(ftp_nb_put, arginfo_ftp_nb_put)
+	ZEND_FE(ftp_size, arginfo_ftp_size)
+	ZEND_FE(ftp_mdtm, arginfo_ftp_mdtm)
+	ZEND_FE(ftp_rename, arginfo_ftp_rename)
+	ZEND_FE(ftp_delete, arginfo_ftp_delete)
+	ZEND_FE(ftp_site, arginfo_ftp_site)
+	ZEND_FE(ftp_close, arginfo_ftp_close)
+#if PHP_VERSION_ID >= 80400
+	ZEND_RAW_FENTRY("ftp_quit", zif_ftp_close, arginfo_ftp_quit, 0, NULL, NULL)
+#else
+	ZEND_RAW_FENTRY("ftp_quit", zif_ftp_close, arginfo_ftp_quit, 0)
+#endif
+	ZEND_FE(ftp_set_option, arginfo_ftp_set_option)
+	ZEND_FE(ftp_get_option, arginfo_ftp_get_option)
+#endif
+    ZEND_FE(swoole_tracer_leak_detect,   arginfo_swoole_tracer_leak_detect)
+    ZEND_FE(swoole_tracer_prof_begin,    arginfo_swoole_tracer_prof_begin)
+    ZEND_FE(swoole_tracer_prof_end,      arginfo_swoole_tracer_prof_end)
     PHP_FE_END /* Must be the last line in swoole_functions[] */
 };
 
@@ -195,8 +315,14 @@ static const zend_module_dep swoole_deps[] = {
 #ifdef SW_USE_CURL
     ZEND_MOD_REQUIRED("curl")
 #endif
-#if defined(SW_USE_PGSQL) || defined(SW_USE_ORACLE) || defined(SW_USE_SQLITE)
+#if defined(SW_USE_PGSQL) || defined(SW_USE_ORACLE) || defined(SW_USE_SQLITE) || defined(SW_USE_FIREBIRD)
     ZEND_MOD_REQUIRED("pdo")
+#endif
+#ifdef SW_HAVE_FTP
+	ZEND_MOD_CONFLICTS("ftp")
+#endif
+#ifdef SW_HAVE_SSH2LIB
+	ZEND_MOD_CONFLICTS("ssh2")
 #endif
 
     ZEND_MOD_END
@@ -232,72 +358,71 @@ ZEND_GET_MODULE(swoole)
 #endif
 
 // clang-format off
-/* {{{ PHP_INI
- */
-
 PHP_INI_BEGIN()
-/**
- * enable swoole coroutine
- */
 STD_ZEND_INI_BOOLEAN("swoole.enable_library", "On", PHP_INI_ALL, OnUpdateBool, enable_library, zend_swoole_globals, swoole_globals)
 STD_ZEND_INI_BOOLEAN("swoole.enable_fiber_mock", "Off", PHP_INI_ALL, OnUpdateBool, enable_fiber_mock, zend_swoole_globals, swoole_globals)
-/**
- * enable swoole coroutine epreemptive scheduler
- */
 STD_ZEND_INI_BOOLEAN("swoole.enable_preemptive_scheduler", "Off", PHP_INI_ALL, OnUpdateBool, enable_preemptive_scheduler, zend_swoole_globals, swoole_globals)
-/**
- * display error
- */
 STD_ZEND_INI_BOOLEAN("swoole.display_errors", "On", PHP_INI_ALL, OnUpdateBool, display_errors, zend_swoole_globals, swoole_globals)
-/**
- * use short class name
- */
 STD_ZEND_INI_BOOLEAN("swoole.use_shortname", "On", PHP_INI_SYSTEM, OnUpdateBool, use_shortname, zend_swoole_globals, swoole_globals)
-/**
- * unix socket buffer size
- */
-STD_PHP_INI_ENTRY("swoole.unixsock_buffer_size", ZEND_TOSTR(SW_SOCKET_BUFFER_SIZE), PHP_INI_ALL, OnUpdateLong, socket_buffer_size, zend_swoole_globals, swoole_globals)
+STD_PHP_INI_ENTRY("swoole.socket_buffer_size", ZEND_TOSTR(SW_SOCKET_BUFFER_SIZE), PHP_INI_ALL, OnUpdateLong, socket_buffer_size, zend_swoole_globals, swoole_globals)
+STD_ZEND_INI_BOOLEAN("swoole.blocking_detection", "Off", PHP_INI_SYSTEM, OnUpdateBool, blocking_detection, zend_swoole_globals, swoole_globals)
+STD_PHP_INI_ENTRY("swoole.blocking_threshold", "100000", PHP_INI_SYSTEM, OnUpdateLong, blocking_threshold, zend_swoole_globals, swoole_globals)
+STD_ZEND_INI_BOOLEAN("swoole.profile", "Off", PHP_INI_SYSTEM, OnUpdateBool, profile, zend_swoole_globals, swoole_globals)
+STD_ZEND_INI_BOOLEAN("swoole.leak_detection", "Off", PHP_INI_SYSTEM, OnUpdateBool, leak_detection, zend_swoole_globals, swoole_globals)
 PHP_INI_END()
 // clang-format on
 
 static void php_swoole_init_globals(zend_swoole_globals *swoole_globals) {
-    swoole_globals->enable_library = 1;
-    swoole_globals->enable_fiber_mock = 0;
-    swoole_globals->enable_preemptive_scheduler = 0;
+    swoole_globals->enable_library = true;
+    swoole_globals->enable_fiber_mock = false;
+    swoole_globals->enable_preemptive_scheduler = false;
     swoole_globals->socket_buffer_size = SW_SOCKET_BUFFER_SIZE;
-    swoole_globals->display_errors = 1;
-    swoole_globals->use_shortname = 1;
+    swoole_globals->display_errors = true;
+    swoole_globals->use_shortname = true;
     swoole_globals->in_autoload = nullptr;
+    swoole_globals->blocking_detection = false;
+    swoole_globals->blocking_threshold = 100000;
+    swoole_globals->profile = false;
+    swoole_globals->leak_detection = false;
+
     if (strcmp("cli", sapi_module.name) == 0 || strcmp("phpdbg", sapi_module.name) == 0 ||
         strcmp("embed", sapi_module.name) == 0 || strcmp("micro", sapi_module.name) == 0) {
-        swoole_globals->cli = 1;
+        swoole_globals->cli = true;
     }
 }
 
 void php_swoole_register_shutdown_function(const char *function) {
-    php_shutdown_function_entry shutdown_function_entry;
 #if PHP_VERSION_ID >= 80500
+    php_shutdown_function_entry shutdown_function_entry = {
+        .fci_cache = empty_fcall_info_cache,
+        .params = NULL,
+        .param_count = 0,
+    };
+    auto fn_len = strlen(function);
+    auto fn_entry = (zend_function *) zend_hash_str_find_ptr(EG(function_table), function, fn_len);
+    assert(fn_entry);
+    shutdown_function_entry.fci_cache.function_handler = fn_entry;
+    register_user_shutdown_function(function, fn_len, &shutdown_function_entry);
+#else
+    php_shutdown_function_entry shutdown_function_entry;
     zval function_name;
-    memset(&shutdown_function_entry, 0, sizeof(php_shutdown_function_entry));
-    ZVAL_STRING(&function_name, function);
-    shutdown_function_entry.params = NULL;
-    shutdown_function_entry.param_count = 0;
-    register_user_shutdown_function(Z_STRVAL(function_name), Z_STRLEN(function_name), &shutdown_function_entry);
-    zval_ptr_dtor(&function_name);
-#elif PHP_VERSION_ID >= 80100
-    zval function_name;
+    // In the user_shutdown_function_dtor function, the memory for the function name will be released,
+    // so must not free it manually here.
     ZVAL_STRING(&function_name, function);
     zend_fcall_info_init(
-        &function_name, 0, &shutdown_function_entry.fci, &shutdown_function_entry.fci_cache, NULL, NULL);
+        &function_name, 0, &shutdown_function_entry.fci, &shutdown_function_entry.fci_cache, nullptr, nullptr);
     register_user_shutdown_function(Z_STRVAL(function_name), Z_STRLEN(function_name), &shutdown_function_entry);
-#else
-    zval *function_name;
-    shutdown_function_entry.arg_count = 0;
-    shutdown_function_entry.arguments = NULL;
-    function_name = &shutdown_function_entry.function_name;
-    ZVAL_STRING(function_name, function);
-    register_user_shutdown_function(Z_STRVAL_P(function_name), Z_STRLEN_P(function_name), &shutdown_function_entry);
 #endif
+}
+
+static bool php_swoole_parse_nonnegative_size(zval *zv, const char *name, zend_long *value) {
+    zend_long size = php_swoole_parse_to_size(zv);
+    if (size < 0) {
+        php_swoole_fatal_error(E_WARNING, "%s must be greater than or equal to 0, got " ZEND_LONG_FMT, name, size);
+        return false;
+    }
+    *value = size;
+    return true;
 }
 
 void php_swoole_set_global_option(HashTable *vht) {
@@ -379,7 +504,10 @@ void php_swoole_set_global_option(HashTable *vht) {
         Socket::default_read_timeout = timeout_format(ztmp);
     }
     if (php_swoole_array_get_value(vht, "socket_buffer_size", ztmp)) {
-        Socket::default_buffer_size = php_swoole_parse_to_size(ztmp);
+        zend_long v;
+        if (php_swoole_parse_nonnegative_size(ztmp, "socket_buffer_size", &v)) {
+            Socket::default_buffer_size = SW_MIN(v, UINT32_MAX);
+        }
     }
     if (php_swoole_array_get_value(vht, "socket_timeout", ztmp)) {
         Socket::default_read_timeout = Socket::default_write_timeout = timeout_format(ztmp);
@@ -387,40 +515,60 @@ void php_swoole_set_global_option(HashTable *vht) {
     // [HTTP2]
     // ======================================================================
     if (php_swoole_array_get_value(vht, "http2_header_table_size", ztmp)) {
-        swoole::http2::put_default_setting(SW_HTTP2_SETTING_HEADER_TABLE_SIZE, php_swoole_parse_to_size(ztmp));
+        zend_long v;
+        if (php_swoole_parse_nonnegative_size(ztmp, "http2_header_table_size", &v)) {
+            swoole::http2::put_default_setting(SW_HTTP2_SETTING_HEADER_TABLE_SIZE, SW_MIN(v, UINT32_MAX));
+        }
     }
     if (php_swoole_array_get_value(vht, "http2_enable_push", ztmp)) {
-        swoole::http2::put_default_setting(SW_HTTP2_SETTINGS_ENABLE_PUSH, zval_get_long(ztmp));
+        zend_long v = zval_get_long(ztmp);
+        if (v < 0) {
+            php_swoole_fatal_error(
+                E_WARNING, "http2_enable_push must be greater than or equal to 0, got " ZEND_LONG_FMT, v);
+        } else {
+            swoole::http2::put_default_setting(SW_HTTP2_SETTINGS_ENABLE_PUSH, SW_MIN(v, UINT32_MAX));
+        }
     }
     if (php_swoole_array_get_value(vht, "http2_max_concurrent_streams", ztmp)) {
-        swoole::http2::put_default_setting(SW_HTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, zval_get_long(ztmp));
+        zend_long v = zval_get_long(ztmp);
+        if (v < 0) {
+            php_swoole_fatal_error(
+                E_WARNING, "http2_max_concurrent_streams must be greater than or equal to 0, got " ZEND_LONG_FMT, v);
+        } else {
+            swoole::http2::put_default_setting(SW_HTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, SW_MIN(v, UINT32_MAX));
+        }
     }
     if (php_swoole_array_get_value(vht, "http2_init_window_size", ztmp)) {
-        swoole::http2::put_default_setting(SW_HTTP2_SETTINGS_INIT_WINDOW_SIZE, php_swoole_parse_to_size(ztmp));
+        zend_long v;
+        if (php_swoole_parse_nonnegative_size(ztmp, "http2_init_window_size", &v)) {
+            swoole::http2::put_default_setting(SW_HTTP2_SETTINGS_INIT_WINDOW_SIZE, SW_MIN(v, UINT32_MAX));
+        }
     }
     if (php_swoole_array_get_value(vht, "http2_max_frame_size", ztmp)) {
-        swoole::http2::put_default_setting(SW_HTTP2_SETTINGS_MAX_FRAME_SIZE, php_swoole_parse_to_size(ztmp));
+        zend_long v;
+        if (php_swoole_parse_nonnegative_size(ztmp, "http2_max_frame_size", &v)) {
+            swoole::http2::put_default_setting(SW_HTTP2_SETTINGS_MAX_FRAME_SIZE, SW_MIN(v, UINT32_MAX));
+        }
     }
     if (php_swoole_array_get_value(vht, "http2_max_header_list_size", ztmp)) {
-        swoole::http2::put_default_setting(SW_HTTP2_SETTINGS_MAX_HEADER_LIST_SIZE, php_swoole_parse_to_size(ztmp));
+        zend_long v;
+        if (php_swoole_parse_nonnegative_size(ztmp, "http2_max_header_list_size", &v)) {
+            swoole::http2::put_default_setting(SW_HTTP2_SETTINGS_MAX_HEADER_LIST_SIZE, SW_MIN(v, UINT32_MAX));
+        }
     }
-}
-
-void php_swoole_register_rshutdown_callback(swoole::Callback cb, void *private_data) {
-    rshutdown_callbacks.append(cb, private_data);
 }
 
 SW_API bool php_swoole_is_enable_coroutine() {
+#ifndef _WIN32
     if (sw_server()) {
         return sw_server()->is_enable_coroutine();
-    } else {
-        return SwooleG.enable_coroutine;
     }
+#endif
+    return SwooleG.enable_coroutine;
 }
 
 SW_API zend_long php_swoole_parse_to_size(zval *zv) {
     if (ZVAL_IS_STRING(zv)) {
-#if PHP_VERSION_ID >= 80200
         zend_string *errstr;
         auto size = zend_ini_parse_quantity(Z_STR_P(zv), &errstr);
         if (errstr) {
@@ -429,9 +577,6 @@ SW_API zend_long php_swoole_parse_to_size(zval *zv) {
             zend_string_release(errstr);
         }
         return size;
-#else
-        return zend_atol(Z_STRVAL_P(zv), Z_STRLEN_P(zv));
-#endif
     } else {
         return zval_get_long(zv);
     }
@@ -439,7 +584,7 @@ SW_API zend_long php_swoole_parse_to_size(zval *zv) {
 
 SW_API zend_string *php_swoole_serialize(zval *zdata) {
     php_serialize_data_t var_hash;
-    smart_str serialized_data = {0};
+    smart_str serialized_data = {};
 
     PHP_VAR_SERIALIZE_INIT(var_hash);
     php_var_serialize(&serialized_data, zdata, &var_hash);
@@ -447,13 +592,13 @@ SW_API zend_string *php_swoole_serialize(zval *zdata) {
 
     zend_string *result = nullptr;
     if (!EG(exception)) {
-        result = zend_string_init(serialized_data.s->val, serialized_data.s->len, 1);
+        result = zend_string_init(serialized_data.s->val, serialized_data.s->len, true);
     }
     smart_str_free(&serialized_data);
     return result;
 }
 
-SW_API bool php_swoole_unserialize(zend_string *data, zval *zv) {
+SW_API bool php_swoole_unserialize(const zend_string *data, zval *zv) {
     php_unserialize_data_t var_hash;
     const char *p = ZSTR_VAL(data);
     size_t l = ZSTR_LEN(data);
@@ -478,6 +623,15 @@ static void fatal_error(int code, const char *format, ...) {
 
     zend::print_error(exception, E_ERROR);
 
+    if (code == SW_ERROR_CO_HAS_BEEN_BOUND) {
+        fprintf(stderr,
+                "\n [Coroutine-%ld] Stack trace:"
+                "\n -------------------------------------------------------------------"
+                "\n",
+                Coroutine::get_socket_bound_cid());
+        sw_php_print_backtrace(Coroutine::get_socket_bound_cid());
+    }
+
 #ifdef SW_THREAD
     if (!tsrm_is_main_thread()) {
         php_swoole_thread_bailout();
@@ -486,8 +640,19 @@ static void fatal_error(int code, const char *format, ...) {
     swoole_exit(255);
 }
 
+static void print_backtrace() {
+    fprintf(stderr, "\nStack trace:\n");
+    sw_php_print_backtrace_impl(0);
+}
+
 static void bug_report_message_init() {
     SwooleG.bug_report_message += swoole::std_string::format("PHP_VERSION : %s\n", PHP_VERSION);
+}
+
+static int g_module_number_;
+
+int sw_module_number() {
+    return g_module_number_;
 }
 
 /* {{{ PHP_MINIT_FUNCTION
@@ -495,6 +660,8 @@ static void bug_report_message_init() {
 PHP_MINIT_FUNCTION(swoole) {
     ZEND_INIT_MODULE_GLOBALS(swoole, php_swoole_init_globals, nullptr);
     REGISTER_INI_ENTRIES();
+
+    g_module_number_ = module_number;
 
     // clang-format off
     // MUST be on the same line for the inspection tool to recognize correctly
@@ -552,11 +719,6 @@ PHP_MINIT_FUNCTION(swoole) {
     SW_REGISTER_BOOL_CONSTANT("SWOOLE_SOCK_SYNC", 0);
     SW_REGISTER_BOOL_CONSTANT("SWOOLE_SOCK_ASYNC", 1);
 
-    SW_REGISTER_LONG_CONSTANT("SWOOLE_SYNC", SW_FLAG_SYNC);
-    SW_REGISTER_LONG_CONSTANT("SWOOLE_ASYNC", SW_FLAG_ASYNC);
-    SW_REGISTER_LONG_CONSTANT("SWOOLE_KEEP", SW_FLAG_KEEP);
-
-#ifdef SW_USE_OPENSSL
     SW_REGISTER_LONG_CONSTANT("SWOOLE_SSL", SW_SOCK_SSL);
 
     /**
@@ -602,26 +764,23 @@ PHP_MINIT_FUNCTION(swoole) {
     SW_REGISTER_LONG_CONSTANT("SWOOLE_SSL_SSLv3", SW_SSL_SSLv3);
 #endif
     SW_REGISTER_LONG_CONSTANT("SWOOLE_SSL_TLSv1", SW_SSL_TLSv1);
-
 #ifdef TLS1_1_VERSION
     SW_REGISTER_LONG_CONSTANT("SWOOLE_SSL_TLSv1_1", SW_SSL_TLSv1_1);
 #endif
-
 #ifdef TLS1_2_VERSION
     SW_REGISTER_LONG_CONSTANT("SWOOLE_SSL_TLSv1_2", SW_SSL_TLSv1_2);
 #endif
-
 #ifdef TLS1_3_VERSION
     SW_REGISTER_LONG_CONSTANT("SWOOLE_SSL_TLSv1_3", SW_SSL_TLSv1_3);
 #endif
-
 #ifdef SW_SUPPORT_DTLS
     SW_REGISTER_LONG_CONSTANT("SWOOLE_SSL_DTLS", SW_SSL_DTLS);
 #endif
-
     SW_REGISTER_LONG_CONSTANT("SWOOLE_SSL_SSLv2", SW_SSL_SSLv2);
-#endif
 
+    /**
+     * Register event constants
+     */
     SW_REGISTER_LONG_CONSTANT("SWOOLE_EVENT_READ", SW_EVENT_READ);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_EVENT_WRITE", SW_EVENT_WRITE);
 
@@ -653,6 +812,7 @@ PHP_MINIT_FUNCTION(swoole) {
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_FILE_NOT_EXIST", SW_ERROR_FILE_NOT_EXIST);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_FILE_TOO_LARGE", SW_ERROR_FILE_TOO_LARGE);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_FILE_EMPTY", SW_ERROR_FILE_EMPTY);
+    SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_DIR_NOT_EXIST", SW_ERROR_DIR_NOT_EXIST);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_DNSLOOKUP_DUPLICATE_REQUEST", SW_ERROR_DNSLOOKUP_DUPLICATE_REQUEST);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_DNSLOOKUP_RESOLVE_FAILED", SW_ERROR_DNSLOOKUP_RESOLVE_FAILED);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_DNSLOOKUP_RESOLVE_TIMEOUT", SW_ERROR_DNSLOOKUP_RESOLVE_TIMEOUT);
@@ -661,9 +821,12 @@ PHP_MINIT_FUNCTION(swoole) {
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_BAD_IPV6_ADDRESS", SW_ERROR_BAD_IPV6_ADDRESS);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_UNREGISTERED_SIGNAL", SW_ERROR_UNREGISTERED_SIGNAL);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_BAD_HOST_ADDR", SW_ERROR_BAD_HOST_ADDR);
+    SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_BAD_PORT", SW_ERROR_BAD_PORT);
+    SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_BAD_SOCKET_TYPE", SW_ERROR_BAD_SOCKET_TYPE);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_EVENT_REMOVE_FAILED", SW_ERROR_EVENT_REMOVE_FAILED);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_EVENT_ADD_FAILED", SW_ERROR_EVENT_ADD_FAILED);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_EVENT_UPDATE_FAILED", SW_ERROR_EVENT_UPDATE_FAILED);
+    SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_EVENT_UNKNOWN_DATA", SW_ERROR_EVENT_UNKNOWN_DATA);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_SESSION_CLOSED_BY_SERVER", SW_ERROR_SESSION_CLOSED_BY_SERVER);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_SESSION_CLOSED_BY_CLIENT", SW_ERROR_SESSION_CLOSED_BY_CLIENT);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_SESSION_CLOSING", SW_ERROR_SESSION_CLOSING);
@@ -683,6 +846,7 @@ PHP_MINIT_FUNCTION(swoole) {
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_SSL_RESET", SW_ERROR_SSL_RESET);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_SSL_HANDSHAKE_FAILED", SW_ERROR_SSL_HANDSHAKE_FAILED);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_SSL_CREATE_CONTEXT_FAILED", SW_ERROR_SSL_CREATE_CONTEXT_FAILED);
+    SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_SSL_CREATE_SESSION_FAILED", SW_ERROR_SSL_CREATE_SESSION_FAILED);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_PACKAGE_LENGTH_TOO_LARGE", SW_ERROR_PACKAGE_LENGTH_TOO_LARGE);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_PACKAGE_LENGTH_NOT_FOUND", SW_ERROR_PACKAGE_LENGTH_NOT_FOUND);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_DATA_LENGTH_TOO_LARGE", SW_ERROR_DATA_LENGTH_TOO_LARGE);
@@ -695,17 +859,20 @@ PHP_MINIT_FUNCTION(swoole) {
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_HTTP2_STREAM_NOT_FOUND", SW_ERROR_HTTP2_STREAM_NOT_FOUND);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_HTTP2_STREAM_IGNORE", SW_ERROR_HTTP2_STREAM_IGNORE);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_HTTP2_SEND_CONTROL_FRAME_FAILED", SW_ERROR_HTTP2_SEND_CONTROL_FRAME_FAILED);
+    SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_HTTP2_INTERNAL_ERROR", SW_ERROR_HTTP2_INTERNAL_ERROR);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_AIO_BAD_REQUEST", SW_ERROR_AIO_BAD_REQUEST);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_AIO_CANCELED", SW_ERROR_AIO_CANCELED);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_AIO_TIMEOUT", SW_ERROR_AIO_TIMEOUT);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_CLIENT_NO_CONNECTION", SW_ERROR_CLIENT_NO_CONNECTION);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_SOCKET_CLOSED", SW_ERROR_SOCKET_CLOSED);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_SOCKET_POLL_TIMEOUT", SW_ERROR_SOCKET_POLL_TIMEOUT);
+    SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_SOCKET_NOT_EXISTS", SW_ERROR_SOCKET_NOT_EXISTS);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_SOCKS5_UNSUPPORT_VERSION", SW_ERROR_SOCKS5_UNSUPPORT_VERSION);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_SOCKS5_UNSUPPORT_METHOD", SW_ERROR_SOCKS5_UNSUPPORT_METHOD);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_SOCKS5_AUTH_FAILED", SW_ERROR_SOCKS5_AUTH_FAILED);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_SOCKS5_SERVER_ERROR", SW_ERROR_SOCKS5_SERVER_ERROR);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_SOCKS5_HANDSHAKE_FAILED", SW_ERROR_SOCKS5_HANDSHAKE_FAILED);
+    SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_SOCKS5_CONNECT_FAILED", SW_ERROR_SOCKS5_CONNECT_FAILED);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_HTTP_PROXY_HANDSHAKE_ERROR", SW_ERROR_HTTP_PROXY_HANDSHAKE_ERROR);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_HTTP_INVALID_PROTOCOL", SW_ERROR_HTTP_INVALID_PROTOCOL);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_ERROR_HTTP_PROXY_HANDSHAKE_FAILED", SW_ERROR_HTTP_PROXY_HANDSHAKE_FAILED);
@@ -797,6 +964,9 @@ PHP_MINIT_FUNCTION(swoole) {
     SW_REGISTER_LONG_CONSTANT("SWOOLE_TRACE_CO_ODBC", SW_TRACE_CO_ODBC);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_TRACE_CO_ORACLE", SW_TRACE_CO_ORACLE);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_TRACE_CO_SQLITE", SW_TRACE_CO_SQLITE);
+    SW_REGISTER_LONG_CONSTANT("SWOOLE_TRACE_CO_FIREBIRD", SW_TRACE_CO_FIREBIRD);
+    SW_REGISTER_LONG_CONSTANT("SWOOLE_TRACE_CO_SSH2", SW_TRACE_CO_SSH2);
+    SW_REGISTER_LONG_CONSTANT("SWOOLE_TRACE_THREAD", SW_TRACE_THREAD);
     SW_REGISTER_LONG_CONSTANT("SWOOLE_TRACE_ALL", SW_TRACE_ALL);
 
     /**
@@ -817,7 +987,9 @@ PHP_MINIT_FUNCTION(swoole) {
     SW_REGISTER_LONG_CONSTANT("SWOOLE_LOG_ROTATION_EVERY_MINUTE", SW_LOG_ROTATION_EVERY_MINUTE);
 
     SW_REGISTER_LONG_CONSTANT("SWOOLE_IPC_NONE", SW_IPC_NONE);
+#ifndef _WIN32
     SW_REGISTER_LONG_CONSTANT("SWOOLE_IPC_UNIXSOCK", SW_IPC_UNIXSOCK);
+#endif
     SW_REGISTER_LONG_CONSTANT("SWOOLE_IPC_SOCKET", SW_IPC_SOCKET);
 
     /**
@@ -860,11 +1032,17 @@ PHP_MINIT_FUNCTION(swoole) {
     /** <Sort by dependency> **/
     php_swoole_event_minit(module_number);
     // base
+#ifndef _WIN32
     php_swoole_atomic_minit(module_number);
     php_swoole_lock_minit(module_number);
+#endif
+#ifndef _WIN32
     php_swoole_process_minit(module_number);
     php_swoole_process_pool_minit(module_number);
+#endif
+#ifndef _WIN32
     php_swoole_table_minit(module_number);
+#endif
     php_swoole_timer_minit(module_number);
     // coroutine
     php_swoole_coroutine_minit(module_number);
@@ -875,21 +1053,33 @@ PHP_MINIT_FUNCTION(swoole) {
     php_swoole_runtime_minit(module_number);
     // client
     php_swoole_socket_coro_minit(module_number);
+#ifndef _WIN32
     php_swoole_client_minit(module_number);
     php_swoole_client_async_minit(module_number);
+#endif
     php_swoole_client_coro_minit(module_number);
     php_swoole_http_client_coro_minit(module_number);
     php_swoole_http2_client_coro_minit(module_number);
+#ifdef SW_HAVE_SSH2LIB
+    php_swoole_ssh2_minit(module_number);
+#endif
+#ifdef SW_HAVE_FTP
+    PHP_MINIT(ftp)(type, module_number);
+#endif
     // server
+#ifndef _WIN32
     php_swoole_server_minit(module_number);
     php_swoole_server_port_minit(module_number);
+#endif
     php_swoole_http_request_minit(module_number);
     php_swoole_http_response_minit(module_number);
     php_swoole_http_cookie_minit(module_number);
+#ifndef _WIN32
     php_swoole_http_server_minit(module_number);
-    php_swoole_http_server_coro_minit(module_number);
     php_swoole_websocket_server_minit(module_number);
     php_swoole_redis_server_minit(module_number);
+#endif
+    php_swoole_http_server_coro_minit(module_number);
     php_swoole_name_resolver_minit(module_number);
 #ifdef SW_USE_PGSQL
     php_swoole_pgsql_minit(module_number);
@@ -903,6 +1093,9 @@ PHP_MINIT_FUNCTION(swoole) {
 #ifdef SW_USE_SQLITE
     php_swoole_sqlite_minit(module_number);
 #endif
+#ifdef SW_USE_FIREBIRD
+    php_swoole_firebird_minit(module_number);
+#endif
 #ifdef SW_THREAD
     php_swoole_thread_minit(module_number);
     php_swoole_thread_atomic_minit(module_number);
@@ -915,12 +1108,15 @@ PHP_MINIT_FUNCTION(swoole) {
 #ifdef SW_STDEXT
     php_swoole_stdext_minit(module_number);
 #endif
+    php_swoole_tracer_minit(module_number);
 
     SwooleG.fatal_error = fatal_error;
+    SwooleG.print_backtrace = print_backtrace;
+
     Socket::default_buffer_size = SWOOLE_G(socket_buffer_size);
     SwooleG.dns_cache_refresh_time = 60;
 
-    // enable pcre.jit and use swoole extension on MacOS will lead to coredump, disable it temporarily
+    // enable pcre.jit and use swoole extension on macOS will lead to core dump, disable it temporarily
 #if defined(PHP_PCRE_VERSION) && defined(HAVE_PCRE_JIT_SUPPORT) && __MACH__ && !defined(SW_DEBUG)
     PCRE_G(jit) = 0;
 #endif
@@ -937,17 +1133,20 @@ PHP_MSHUTDOWN_FUNCTION(swoole) {
     zend::known_strings_dtor();
 
     php_swoole_runtime_mshutdown();
-    php_swoole_websocket_server_mshutdown();
 #ifdef SW_USE_PGSQL
     php_swoole_pgsql_mshutdown();
 #endif
-
 #ifdef SW_USE_ORACLE
     php_swoole_oracle_mshutdown();
 #endif
-
 #ifdef SW_USE_SQLITE
     php_swoole_sqlite_mshutdown();
+#endif
+#ifdef SW_USE_FIREBIRD
+    php_swoole_firebird_mshutdown();
+#endif
+#ifdef SW_HAVE_SSH2LIB
+    php_swoole_ssh2_mshutdown();
 #endif
 
     swoole_clean();
@@ -1013,7 +1212,6 @@ PHP_MINFO_FUNCTION(swoole) {
 #ifdef SW_SOCKETS
     php_info_print_table_row(2, "sockets", "enabled");
 #endif
-#ifdef SW_USE_OPENSSL
 #ifdef OPENSSL_VERSION_TEXT
     php_info_print_table_row(2, "openssl", OPENSSL_VERSION_TEXT);
 #else
@@ -1021,7 +1219,6 @@ PHP_MINFO_FUNCTION(swoole) {
 #endif
 #ifdef SW_SUPPORT_DTLS
     php_info_print_table_row(2, "dtls", "enabled");
-#endif
 #endif
     php_info_print_table_row(2, "http2", "enabled");
     php_info_print_table_row(2, "json", "enabled");
@@ -1070,6 +1267,9 @@ PHP_MINFO_FUNCTION(swoole) {
     php_info_print_table_row(2, "tcmalloc", "enabled");
 #endif
 #ifdef SW_USE_PGSQL
+    char libpq_version[16];
+    swoole_libpq_version(libpq_version, sizeof(libpq_version));
+    php_info_print_table_row(2, "postgresql(libpq) version", libpq_version);
     php_info_print_table_row(2, "coroutine_pgsql", "enabled");
 #endif
 #ifdef SW_USE_ODBC
@@ -1081,13 +1281,31 @@ PHP_MINFO_FUNCTION(swoole) {
 #ifdef SW_USE_SQLITE
     php_info_print_table_row(2, "coroutine_sqlite", "enabled");
 #endif
+#ifdef SW_USE_FIREBIRD
+    php_info_print_table_row(2, "coroutine_firebird", "enabled");
+#endif
 #ifdef SW_USE_IOURING
     php_info_print_table_row(2, "io_uring", "enabled");
+#endif
+#ifdef SW_USE_URING_SOCKET
+    php_info_print_table_row(2, "uring_socket", "enabled");
+#endif
+#ifdef SW_USE_IOCP
+    php_info_print_table_row(2, "iocp", "enabled");
+#endif
+#ifdef SW_USE_IOCP_SOCKET
+    php_info_print_table_row(2, "iocp_socket", "enabled");
 #endif
 #ifdef HAVE_BOOST_STACKTRACE
     php_info_print_table_row(2, "boost stacktrace", "enabled");
 #elif defined(HAVE_EXECINFO)
     php_info_print_table_row(2, "execinfo", "enabled");
+#endif
+#ifdef SW_HAVE_SSH2LIB
+    php_swoole_ssh2_minfo();
+#endif
+#ifdef SW_HAVE_FTP
+    PHP_MINFO(ftp)(zend_module);
 #endif
     php_info_print_table_end();
 
@@ -1095,62 +1313,62 @@ PHP_MINFO_FUNCTION(swoole) {
 }
 /* }}} */
 
-static void *_sw_emalloc(size_t size) {
+static void *sw_emalloc(size_t size) {
     return emalloc(size);
 }
 
-static void *_sw_ecalloc(size_t nmemb, size_t size) {
+static void *sw_ecalloc(size_t nmemb, size_t size) {
     return ecalloc(nmemb, size);
 }
 
-static void *_sw_erealloc(void *address, size_t size) {
+static void *sw_erealloc(void *address, size_t size) {
     return erealloc(address, size);
 }
 
-static void _sw_efree(void *address) {
+static void sw_efree(void *address) {
     efree(address);
 }
 
-static void *_sw_zend_string_malloc(size_t size) {
-    zend_string *str = zend_string_alloc(size, 0);
+static void *sw_zend_string_malloc(size_t size) {
+    zend_string *str = zend_string_alloc(size, false);
     if (str == nullptr) {
         return nullptr;
     }
     return str->val;
 }
 
-static void *_sw_zend_string_calloc(size_t nmemb, size_t size) {
-    void *mem = _sw_zend_string_malloc(nmemb * size);
+static void *sw_zend_string_calloc(size_t nmemb, size_t size) {
+    void *mem = sw_zend_string_malloc(nmemb * size);
     if (mem) {
         sw_memset_zero(mem, size);
     }
     return mem;
 }
 
-static void *_sw_zend_string_realloc(void *address, size_t size) {
-    zend_string *str = zend_string_realloc(zend::fetch_zend_string_by_val(address), size, 0);
+static void *sw_zend_string_realloc(void *address, size_t size) {
+    zend_string *str = zend_string_realloc(zend::fetch_zend_string_by_val(address), size, false);
     if (str == nullptr) {
         return nullptr;
     }
     return str->val;
 }
 
-static void _sw_zend_string_free(void *address) {
-    zend_string_free(zend::fetch_zend_string_by_val(address));
+static void sw_zend_string_free(void *address) {
+    zend_string_release_ex(zend::fetch_zend_string_by_val(address), false);
 }
 
 static swoole::Allocator php_allocator{
-    _sw_emalloc,
-    _sw_ecalloc,
-    _sw_erealloc,
-    _sw_efree,
+    sw_emalloc,
+    sw_ecalloc,
+    sw_erealloc,
+    sw_efree,
 };
 
 static swoole::Allocator zend_string_allocator{
-    _sw_zend_string_malloc,
-    _sw_zend_string_calloc,
-    _sw_zend_string_realloc,
-    _sw_zend_string_free,
+    sw_zend_string_malloc,
+    sw_zend_string_calloc,
+    sw_zend_string_realloc,
+    sw_zend_string_free,
 };
 
 const swoole::Allocator *sw_php_allocator() {
@@ -1170,7 +1388,7 @@ void sw_php_exit(int status) {
 #endif
 }
 
-bool sw_zval_is_serializable(zval *struc) {
+bool sw_zval_is_serializable(const zval *struc) {
 again:
     switch (Z_TYPE_P(struc)) {
     case IS_OBJECT: {
@@ -1199,6 +1417,9 @@ again:
 }
 
 static void sw_after_fork(void *args) {
+#if PHP_VERSION_ID >= 80500
+    refresh_memory_manager();
+#endif
 #ifdef ZEND_MAX_EXECUTION_TIMERS
     zend_max_execution_timer_init();
 #endif
@@ -1210,6 +1431,12 @@ PHP_RINIT_FUNCTION(swoole) {
     }
 
     SWOOLE_G(req_status) = PHP_SWOOLE_RINIT_BEGIN;
+
+    // Use `sys_get_temp_dir` to obtain the system temporary file directory.
+    // The default temporary directory is `/tmp`, which does not exist on the Android platform.
+    // The system root path is a read-only mapping.
+    // The temporary file directory under termux is `/data/data/com.termux/files/usr/tmp`
+    swoole_set_task_tmpdir(php_get_temporary_directory());
 
     php_swoole_register_shutdown_function("swoole_internal_call_user_shutdown_begin");
 
@@ -1241,13 +1468,14 @@ PHP_RINIT_FUNCTION(swoole) {
 
 #ifdef ZEND_SIGNALS
     /* Disable warning even in ZEND_DEBUG because we may register our own signal handlers  */
-    SIGG(check) = 0;
+    SIGG(check) = false;
 #endif
 
     swoole_add_hook(SW_GLOBAL_HOOK_AFTER_FORK, sw_after_fork, 0);
 
+#ifndef _WIN32
     php_swoole_http_server_rinit();
-    php_swoole_websocket_server_rinit();
+#endif
     php_swoole_coroutine_rinit();
     php_swoole_runtime_rinit();
 #ifdef SW_USE_ORACLE
@@ -1256,6 +1484,7 @@ PHP_RINIT_FUNCTION(swoole) {
 #ifdef SW_THREAD
     php_swoole_thread_rinit();
 #endif
+    php_swoole_tracer_rinit();
 
     SWOOLE_G(req_status) = PHP_SWOOLE_RINIT_END;
 
@@ -1269,36 +1498,37 @@ PHP_RSHUTDOWN_FUNCTION(swoole) {
 
     SWOOLE_G(req_status) = PHP_SWOOLE_RSHUTDOWN_BEGIN;
 
-    rshutdown_callbacks.execute();
-
+#ifndef _WIN32
     php_swoole_server_rshutdown();
     php_swoole_http_server_rshutdown();
-    php_swoole_websocket_server_rshutdown();
-    php_swoole_async_coro_rshutdown();
     php_swoole_redis_server_rshutdown();
+    php_swoole_process_rshutdown();
+#endif
+    php_swoole_http_response_rshutdown();
+    php_swoole_async_coro_rshutdown();
     php_swoole_coroutine_rshutdown();
     php_swoole_coroutine_scheduler_rshutdown();
     php_swoole_timer_rshutdown();
     php_swoole_runtime_rshutdown();
-    php_swoole_process_rshutdown();
 #ifdef SW_THREAD
     php_swoole_thread_rshutdown();
 #endif
+    php_swoole_tracer_rshutdown();
 
+#ifndef _WIN32
     swoole_event_free();
+#endif
 
     SWOOLE_G(req_status) = PHP_SWOOLE_RSHUTDOWN_END;
 
 #ifdef PHP_STREAM_FLAG_NO_CLOSE
     auto php_swoole_set_stdio_no_close = [](const char *name, size_t name_len) {
-        zval *zstream;
-        php_stream *stream;
-
-        zstream = zend_get_constant_str(name, name_len);
+        zval *zstream = zend_get_constant_str(name, name_len);
         if (!zstream) {
             return;
         }
-        stream = (php_stream *) zend_fetch_resource2_ex((zstream), NULL, php_file_le_stream(), php_file_le_pstream());
+        auto *stream =
+            (php_stream *) zend_fetch_resource2_ex((zstream), nullptr, php_file_le_stream(), php_file_le_pstream());
         if (!stream) {
             return;
         }
@@ -1321,7 +1551,7 @@ static uint32_t hashkit_one_at_a_time(const char *key, size_t key_length) {
     uint32_t value = 0;
 
     while (key_length--) {
-        uint32_t val = (uint32_t) *ptr++;
+        auto val = (uint32_t) *ptr++;
         value += val;
         value += (value << 10);
         value ^= (value >> 6);
@@ -1379,7 +1609,11 @@ static PHP_FUNCTION(swoole_strerror) {
     if (error_type == SW_STRERROR_GAI) {
         RETURN_STRING(gai_strerror(swoole_errno));
     } else if (error_type == SW_STRERROR_DNS) {
+#ifdef _WIN32
+        RETURN_STRING(sw_win32_strerror(swoole_errno));
+#else
         RETURN_STRING(hstrerror(swoole_errno));
+#endif
     } else if (error_type == SW_STRERROR_SWOOLE || (swoole_errno > SW_ERROR_BEGIN && swoole_errno < SW_ERROR_END)) {
         RETURN_STRING(swoole_strerror(swoole_errno));
     } else {
@@ -1490,8 +1724,7 @@ static PHP_FUNCTION(swoole_errno) {
 }
 
 PHP_FUNCTION(swoole_set_process_name) {
-    zend_function *cli_set_process_title =
-        (zend_function *) zend_hash_str_find_ptr(EG(function_table), ZEND_STRL("cli_set_process_title"));
+    auto *cli_set_process_title = zend::get_function(ZEND_STRL("cli_set_process_title"));
     if (!cli_set_process_title) {
         php_swoole_fatal_error(E_WARNING, "swoole_set_process_name only support in CLI mode");
         RETURN_FALSE;
@@ -1500,45 +1733,117 @@ PHP_FUNCTION(swoole_set_process_name) {
 }
 
 static PHP_FUNCTION(swoole_get_local_ip) {
-    struct sockaddr_in *s4;
-    struct ifaddrs *ipaddrs, *ifa;
-    void *in_addr;
-    char ip[64];
+    zend_long family = AF_INET;
+    ZEND_PARSE_PARAMETERS_START(0, 1)
+    Z_PARAM_OPTIONAL
+    Z_PARAM_LONG(family)
+    ZEND_PARSE_PARAMETERS_END_EX(RETURN_FALSE);
 
+    array_init(return_value);
+
+#ifndef _WIN32
+    struct ifaddrs *ipaddrs;
     if (getifaddrs(&ipaddrs) != 0) {
         php_swoole_sys_error(E_WARNING, "getifaddrs() failed");
         RETURN_FALSE;
     }
-    array_init(return_value);
-    for (ifa = ipaddrs; ifa != nullptr; ifa = ifa->ifa_next) {
+
+    for (struct ifaddrs *ifa = ipaddrs; ifa != nullptr; ifa = ifa->ifa_next) {
         if (ifa->ifa_addr == nullptr || !(ifa->ifa_flags & IFF_UP)) {
             continue;
         }
 
+        if (ifa->ifa_addr->sa_family != family) {
+            continue;
+        }
+
+        swoole::network::Address addr{};
         switch (ifa->ifa_addr->sa_family) {
         case AF_INET:
-            s4 = (struct sockaddr_in *) ifa->ifa_addr;
-            in_addr = &s4->sin_addr;
+            addr.type = SW_SOCK_TCP;
+            memcpy(&addr.addr.inet_v4, ifa->ifa_addr, sizeof(addr.addr.inet_v4));
             break;
         case AF_INET6:
-            // struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)ifa->ifa_addr;
-            // in_addr = &s6->sin6_addr;
-            continue;
+            addr.type = SW_SOCK_TCP6;
+            memcpy(&addr.addr.inet_v6, ifa->ifa_addr, sizeof(addr.addr.inet_v6));
+            break;
         default:
             continue;
         }
-        if (!inet_ntop(ifa->ifa_addr->sa_family, in_addr, ip, sizeof(ip))) {
-            php_error_docref(nullptr, E_WARNING, "%s: inet_ntop failed", ifa->ifa_name);
-        } else {
-            // if (ifa->ifa_addr->sa_family == AF_INET && ntohl(((struct in_addr *) in_addr)->s_addr) ==
-            // INADDR_LOOPBACK)
-            if (strcmp(ip, "127.0.0.1") == 0) {
-                continue;
-            }
-            add_assoc_string(return_value, ifa->ifa_name, ip);
+
+        if (!addr.is_loopback_addr()) {
+            add_assoc_string(return_value, ifa->ifa_name, addr.get_addr());
         }
     }
     freeifaddrs(ipaddrs);
+#else
+    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    ULONG familyWanted = (family == AF_INET) ? AF_INET : (family == AF_INET6 ? AF_INET6 : AF_UNSPEC);
+    ULONG outBufLen = 0;
+    DWORD dwRetVal = 0;
+    PIP_ADAPTER_ADDRESSES pAddresses = NULL;
+    PIP_ADAPTER_ADDRESSES pCurr = NULL;
+
+    dwRetVal = GetAdaptersAddresses(familyWanted, flags, NULL, NULL, &outBufLen);
+    if (dwRetVal != ERROR_BUFFER_OVERFLOW && dwRetVal != ERROR_SUCCESS) {
+        php_swoole_sys_error(E_WARNING, "GetAdaptersAddresses() failed to get size");
+        RETURN_FALSE;
+    }
+
+    pAddresses = (PIP_ADAPTER_ADDRESSES) HeapAlloc(GetProcessHeap(), 0, outBufLen);
+    if (pAddresses == NULL) {
+        php_swoole_sys_error(E_WARNING, "HeapAlloc() failed");
+        RETURN_FALSE;
+    }
+
+    dwRetVal = GetAdaptersAddresses(familyWanted, flags, NULL, pAddresses, &outBufLen);
+    if (dwRetVal != ERROR_SUCCESS) {
+        php_swoole_sys_error(E_WARNING, "GetAdaptersAddresses() failed with error: %ld", dwRetVal);
+        HeapFree(GetProcessHeap(), 0, pAddresses);
+        RETURN_FALSE;
+    }
+
+    for (pCurr = pAddresses; pCurr != NULL; pCurr = pCurr->Next) {
+        if (pCurr->OperStatus != IfOperStatusUp) {
+            continue;
+        }
+
+        for (PIP_ADAPTER_UNICAST_ADDRESS pUnicast = pCurr->FirstUnicastAddress; pUnicast != NULL;
+             pUnicast = pUnicast->Next) {
+            LPSOCKADDR pSockAddr = pUnicast->Address.lpSockaddr;
+
+            if (family != AF_UNSPEC && pSockAddr->sa_family != family) {
+                continue;
+            }
+
+            char ipStr[INET6_ADDRSTRLEN] = {0};
+            DWORD ipStrLen = sizeof(ipStr);
+            if (WSAAddressToStringA(pSockAddr, pUnicast->Address.iSockaddrLength, NULL, ipStr, &ipStrLen) != 0) {
+                continue;
+            }
+            BOOL isLoopback = FALSE;
+            if (pSockAddr->sa_family == AF_INET) {
+                struct sockaddr_in *sin = (struct sockaddr_in *) pSockAddr;
+                unsigned char *ip = (unsigned char *) &sin->sin_addr;
+                if (ip[0] == 127) {  // 127.0.0.0/8
+                    isLoopback = TRUE;
+                }
+            } else if (pSockAddr->sa_family == AF_INET6) {
+                struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *) pSockAddr;
+                if (IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr)) {
+                    isLoopback = TRUE;
+                }
+            }
+            if (isLoopback) {
+                continue;
+            }
+            char friendlyName[256] = {0};
+            wcstombs(friendlyName, pCurr->FriendlyName, sizeof(friendlyName) - 1);
+            add_assoc_string(return_value, friendlyName, ipStr);
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, pAddresses);
+#endif
 }
 
 static PHP_FUNCTION(swoole_get_local_mac) {
@@ -1548,48 +1853,113 @@ static PHP_FUNCTION(swoole_get_local_mac) {
             SW_STRS(buf), "%02X:%02X:%02X:%02X:%02X:%02X", addr[0], addr[1], addr[2], addr[3], addr[4], addr[5]);
         add_assoc_string(zv, name, buf);
     };
-#ifdef SIOCGIFHWADDR
-    struct ifconf ifc;
-    struct ifreq buf[16];
+#ifdef _WIN32
+    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    ULONG outBufLen = 0;
+    DWORD dwRetVal = 0;
+    PIP_ADAPTER_ADDRESSES pAddresses = NULL;
+    PIP_ADAPTER_ADDRESSES pCurr = NULL;
 
-    int sock;
-    int i = 0, num = 0;
-
-    if ((sock = socket(AF_INET, SOCK_STREAM, 0)) < 0) {
-        php_swoole_sys_error(E_WARNING, "new socket failed");
+    dwRetVal = GetAdaptersAddresses(AF_UNSPEC, flags, NULL, NULL, &outBufLen);
+    if (dwRetVal != ERROR_BUFFER_OVERFLOW && dwRetVal != ERROR_SUCCESS) {
+        php_swoole_sys_error(E_WARNING, "GetAdaptersAddresses() failed to get size");
         RETURN_FALSE;
     }
+
+    pAddresses = (PIP_ADAPTER_ADDRESSES) HeapAlloc(GetProcessHeap(), 0, outBufLen);
+    if (pAddresses == NULL) {
+        php_swoole_sys_error(E_WARNING, "HeapAlloc() failed");
+        RETURN_FALSE;
+    }
+
+    dwRetVal = GetAdaptersAddresses(AF_UNSPEC, flags, NULL, pAddresses, &outBufLen);
+    if (dwRetVal != ERROR_SUCCESS) {
+        php_swoole_sys_error(E_WARNING, "GetAdaptersAddresses() failed with error: %ld", dwRetVal);
+        HeapFree(GetProcessHeap(), 0, pAddresses);
+        RETURN_FALSE;
+    }
+
     array_init(return_value);
 
-    ifc.ifc_len = sizeof(buf);
-    ifc.ifc_buf = (caddr_t) buf;
-    if (!ioctl(sock, SIOCGIFCONF, (char *) &ifc)) {
-        num = ifc.ifc_len / sizeof(struct ifreq);
-        while (i < num) {
-            if (!(ioctl(sock, SIOCGIFHWADDR, (char *) &buf[i]))) {
-                add_assoc_address(return_value, buf[i].ifr_name, (unsigned char *) buf[i].ifr_hwaddr.sa_data);
-            }
-            i++;
+    for (pCurr = pAddresses; pCurr != NULL; pCurr = pCurr->Next) {
+        if (pCurr->IfType == IF_TYPE_SOFTWARE_LOOPBACK) {
+            continue;
+        }
+        if (pCurr->PhysicalAddressLength == 6) {
+            char friendlyName[256] = {0};
+            wcstombs(friendlyName, pCurr->FriendlyName, sizeof(friendlyName) - 1);
+            add_assoc_address(return_value, friendlyName, pCurr->PhysicalAddress);
+        }
+    }
+
+    HeapFree(GetProcessHeap(), 0, pAddresses);
+#elif defined(SIOCGIFHWADDR)
+    char buffer[4096];
+    struct ifconf ifc;
+    struct ifreq *ifr;
+    int sock;
+    int num_interfaces;
+
+    if ((sock = socket(AF_INET, SOCK_DGRAM, 0)) < 0) {
+        php_swoole_sys_error(E_WARNING, "socket creation failed");
+        RETURN_FALSE;
+    }
+
+    ifc.ifc_len = sizeof(buffer);
+    ifc.ifc_buf = buffer;
+
+    if (ioctl(sock, SIOCGIFCONF, &ifc) < 0) {
+        php_swoole_sys_error(E_WARNING, "ioctl SIOCGIFCONF failed");
+        close(sock);
+        RETURN_FALSE;
+    }
+
+    array_init(return_value);
+
+    ifr = ifc.ifc_req;
+    num_interfaces = ifc.ifc_len / sizeof(struct ifreq);
+
+    for (int i = 0; i < num_interfaces; i++) {
+        struct ifreq temp_ifr;
+        strncpy(temp_ifr.ifr_name, ifr[i].ifr_name, IFNAMSIZ - 1);
+        temp_ifr.ifr_name[IFNAMSIZ - 1] = '\0';
+
+        if (ioctl(sock, SIOCGIFFLAGS, &temp_ifr) < 0) {
+            continue;
+        }
+
+        if (temp_ifr.ifr_flags & IFF_LOOPBACK) {
+            continue;
+        }
+
+        if (ioctl(sock, SIOCGIFHWADDR, &temp_ifr) == 0) {
+            add_assoc_address(return_value, temp_ifr.ifr_name, (unsigned char *) temp_ifr.ifr_hwaddr.sa_data);
         }
     }
     close(sock);
-#else
-#ifdef LLADDR
+#elif defined(LLADDR)
     ifaddrs *ifas, *ifa;
-    if (getifaddrs(&ifas) == 0) {
-        array_init(return_value);
-        for (ifa = ifas; ifa; ifa = ifa->ifa_next) {
-            if ((ifa->ifa_addr->sa_family == AF_LINK) && ifa->ifa_addr) {
-                add_assoc_address(
-                    return_value, ifa->ifa_name, (unsigned char *) (LLADDR((struct sockaddr_dl *) ifa->ifa_addr)));
+
+    if (getifaddrs(&ifas) != 0) {
+        php_swoole_sys_error(E_WARNING, "getifaddrs failed");
+        RETURN_FALSE;
+    }
+
+    array_init(return_value);
+
+    for (ifa = ifas; ifa != NULL; ifa = ifa->ifa_next) {
+        if (ifa->ifa_addr && !(ifa->ifa_flags & IFF_LOOPBACK) && ifa->ifa_addr->sa_family == AF_LINK) {
+            struct sockaddr_dl *sdl = (struct sockaddr_dl *) ifa->ifa_addr;
+            if (sdl->sdl_alen == 6) {
+                add_assoc_address(return_value, ifa->ifa_name, (unsigned char *) LLADDR(sdl));
             }
         }
-        freeifaddrs(ifas);
     }
+
+    freeifaddrs(ifas);
 #else
-    php_error_docref(nullptr, E_WARNING, "swoole_get_local_mac is not supported");
+    php_error_docref(nullptr, E_WARNING, "swoole_get_local_mac is not supported on this platform");
     RETURN_FALSE;
-#endif
 #endif
 }
 
@@ -1605,9 +1975,9 @@ static PHP_FUNCTION(swoole_internal_call_user_shutdown_begin) {
 
 static PHP_FUNCTION(swoole_substr_unserialize) {
     zend_long offset, length = 0;
-    char *buf = NULL;
+    char *buf = nullptr;
     size_t buf_len;
-    zval *options = NULL;
+    zval *options = nullptr;
 
     ZEND_PARSE_PARAMETERS_START(2, 4)
     Z_PARAM_STRING(buf, buf_len)
@@ -1632,15 +2002,15 @@ static PHP_FUNCTION(swoole_substr_unserialize) {
     if (length <= 0 || length > (zend_long) (buf_len - offset)) {
         length = buf_len - offset;
     }
-    zend::unserialize(return_value, buf + offset, length, options ? Z_ARRVAL_P(options) : NULL);
+    zend::unserialize(return_value, buf + offset, length, options ? Z_ARRVAL_P(options) : nullptr);
 }
 
 static PHP_FUNCTION(swoole_substr_json_decode) {
     zend_long offset, length = 0;
     char *str;
     size_t str_len;
-    zend_bool assoc = 0; /* return JS objects as PHP objects by default */
-    zend_bool assoc_null = 1;
+    zend_bool assoc = false; /* return JS objects as PHP objects by default */
+    zend_bool assoc_null = true;
     zend_long depth = PHP_JSON_PARSER_DEFAULT_DEPTH;
     zend_long options = 0;
 
@@ -1687,6 +2057,25 @@ static PHP_FUNCTION(swoole_substr_json_decode) {
  * The implicit functions are intended solely for internal testing and will not be documented.
  * These functions are unsafe, do not use if you are not an internal developer.
  */
+struct ImplicitAioTask : swoole::AsyncRequest {
+    Coroutine *co = nullptr;
+    double sleep_time = 0;
+};
+
+static void implicit_aio_task_handler(swoole::AsyncEvent *event) {
+    auto *task = static_cast<ImplicitAioTask *>(event->object);
+    if (task->sleep_time > 0) {
+        std::this_thread::sleep_for(std::chrono::duration<double>(task->sleep_time));
+    }
+    event->error = 0;
+    event->retval = 0;
+}
+
+static void implicit_aio_task_callback(swoole::AsyncEvent *event) {
+    auto *task = static_cast<ImplicitAioTask *>(event->object);
+    task->co->resume();
+}
+
 static PHP_FUNCTION(swoole_implicit_fn) {
     char *fn;
     size_t l_fn;
@@ -1708,13 +2097,45 @@ static PHP_FUNCTION(swoole_implicit_fn) {
     } else if (SW_STRCASEEQ(fn, l_fn, "refcount")) {
         RETURN_LONG(zval_refcount_p(zargs));
     } else if (SW_STRCASEEQ(fn, l_fn, "func_handler")) {
-        auto fn = zval_get_string(zargs);
-        zend_function *zf = (zend_function *) zend_hash_find_ptr(EG(function_table), fn);
-        zend_string_release(fn);
+        auto fn_str = zval_get_string(zargs);
+        auto *zf = zend::get_function(fn_str);
+        zend_string_release(fn_str);
         if (zf == nullptr) {
             RETURN_FALSE;
         }
         printf("zif_handler=%p\n", zf->internal_function.handler);
+    } else if (SW_STRCASEEQ(fn, l_fn, "aio_task")) {
+        double sleep_time = 0;
+        if (zargs) {
+            if (Z_TYPE_P(zargs) == IS_ARRAY) {
+                zval *ztmp = nullptr;
+                if (php_swoole_array_get_value(Z_ARRVAL_P(zargs), "sleep", ztmp) ||
+                    php_swoole_array_get_value(Z_ARRVAL_P(zargs), "time", ztmp)) {
+                    sleep_time = zval_get_double(ztmp);
+                }
+            } else {
+                sleep_time = zval_get_double(zargs);
+            }
+        }
+
+        Coroutine *co = Coroutine::get_current_safe();
+        auto task = std::make_shared<ImplicitAioTask>();
+        task->co = co;
+        task->sleep_time = sleep_time;
+
+        swoole::AsyncEvent event{};
+        event.data = task;
+        event.object = task.get();
+        event.handler = implicit_aio_task_handler;
+        event.callback = implicit_aio_task_callback;
+
+        swoole::AsyncEvent *submitted_event = swoole::async::dispatch(&event);
+        if (submitted_event == nullptr) {
+            RETURN_FALSE;
+        }
+
+        co->yield();
+        RETURN_BOOL(submitted_event->retval == 0 && submitted_event->error == 0);
     } else {
         zend_throw_exception_ex(swoole_exception_ce, SW_ERROR_INVALID_PARAMS, "unknown fn '%s'", fn);
     }

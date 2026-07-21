@@ -24,7 +24,7 @@ using HttpCookie = swoole::http::Cookie;
 #define ILLEGAL_COOKIE_CHARACTER_PRINT "\",\", \";\", \" \", \"\\t\", \"\\r\", \"\\n\", \"\\013\", or \"\\014\""
 #define ILLEGAL_COOKIE_CHARACTER ",; \t\r\n\013\014"
 
-static const zend_long maxValidSeconds = 253402300800;
+static constexpr zend_long maxValidSeconds = 253402300800;
 
 zend_class_entry *swoole_http_cookie_ce;
 static zend_object_handlers swoole_http_cookie_handlers;
@@ -35,14 +35,14 @@ struct HttpCookieObject {
 };
 
 static sw_inline HttpCookieObject *php_swoole_http_cookie_fetch_object(zend_object *obj) {
-    return (HttpCookieObject *) ((char *) obj - swoole_http_cookie_handlers.offset);
+    return reinterpret_cast<HttpCookieObject *>(reinterpret_cast<char *>(obj) - swoole_http_cookie_handlers.offset);
 }
 
-static HttpCookie *php_swoole_http_get_cookie(zval *zobject) {
+static HttpCookie *php_swoole_http_get_cookie(const zval *zobject) {
     return php_swoole_http_cookie_fetch_object(Z_OBJ_P(zobject))->cookie;
 }
 
-HttpCookie *php_swoole_http_get_cooke_safety(zval *zobject) {
+HttpCookie *php_swoole_http_get_cooke_safety(const zval *zobject) {
     HttpCookie *cookie = php_swoole_http_get_cookie(zobject);
     if (!cookie) {
         swoole_set_last_error(SW_ERROR_HTTP_COOKIE_UNAVAILABLE);
@@ -51,12 +51,12 @@ HttpCookie *php_swoole_http_get_cooke_safety(zval *zobject) {
     return cookie;
 }
 
-void php_swoole_http_response_set_cookie(zval *zobject, HttpCookie *cookie) {
+void php_swoole_http_response_set_cookie(const zval *zobject, HttpCookie *cookie) {
     php_swoole_http_cookie_fetch_object(Z_OBJ_P(zobject))->cookie = cookie;
 }
 
 static zend_object *php_swoole_http_cookie_create_object(zend_class_entry *ce) {
-    HttpCookieObject *httpCookieObject = (HttpCookieObject *) zend_object_alloc(sizeof(HttpCookieObject), ce);
+    auto *httpCookieObject = static_cast<HttpCookieObject *>(zend_object_alloc(sizeof(HttpCookieObject), ce));
     zend_object_std_init(&httpCookieObject->std, ce);
     object_properties_init(&httpCookieObject->std, ce);
     httpCookieObject->std.handlers = &swoole_http_cookie_handlers;
@@ -64,8 +64,9 @@ static zend_object *php_swoole_http_cookie_create_object(zend_class_entry *ce) {
 }
 
 static void php_swoole_http_cookie_free_object(zend_object *object) {
-    HttpCookieObject *httpCookieObject = php_swoole_http_cookie_fetch_object(object);
+    auto *httpCookieObject = php_swoole_http_cookie_fetch_object(object);
     delete httpCookieObject->cookie;
+    zend_object_std_dtor(object);
 }
 
 SW_EXTERN_C_BEGIN
@@ -191,7 +192,7 @@ zend_string *HttpCookie::toString() {
     if (!value) {
         smart_str_appends(&buffer_, "=deleted; expires=");
 
-        date = php_format_date((char *) ZEND_STRL("D, d-M-Y H:i:s T"), 1, 0);
+        date = php_format_date(ZEND_STRL("D, d-M-Y H:i:s T"), 1, 0);
         smart_str_append(&buffer_, date);
         smart_str_appends(&buffer_, "; Max-Age=0");
         zend_string_free(date);
@@ -217,7 +218,7 @@ zend_string *HttpCookie::toString() {
                 return nullptr;
             }
             smart_str_appends(&buffer_, "; expires=");
-            date = php_format_date((char *) ZEND_STRL("D, d-M-Y H:i:s T"), expires, 0);
+            date = php_format_date(ZEND_STRL("D, d-M-Y H:i:s T"), expires, 0);
             smart_str_append(&buffer_, date);
             smart_str_appends(&buffer_, "; Max-Age=");
 
@@ -225,46 +226,46 @@ zend_string *HttpCookie::toString() {
             smart_str_append_long(&buffer_, (zend_long) (diff >= 0 ? diff : 0));
             zend_string_free(date);
         }
+    }
 
-        if (path && ZSTR_LEN(path) > 0) {
-            if (strpbrk(ZSTR_VAL(path), ILLEGAL_COOKIE_CHARACTER) != NULL) {
-                php_swoole_error(E_WARNING, "The path option cannot contain " ILLEGAL_COOKIE_CHARACTER_PRINT);
-                return nullptr;
-            }
-            smart_str_appends(&buffer_, "; path=");
-            smart_str_append(&buffer_, path);
+    if (path && ZSTR_LEN(path) > 0) {
+        if (strpbrk(ZSTR_VAL(path), ILLEGAL_COOKIE_CHARACTER) != nullptr) {
+            php_swoole_error(E_WARNING, "The path option cannot contain " ILLEGAL_COOKIE_CHARACTER_PRINT);
+            return nullptr;
         }
+        smart_str_appends(&buffer_, "; path=");
+        smart_str_append(&buffer_, path);
+    }
 
-        if (domain && ZSTR_LEN(domain) > 0) {
-            if (strpbrk(ZSTR_VAL(domain), ILLEGAL_COOKIE_CHARACTER) != NULL) {
-                php_swoole_error(E_WARNING, "The domain option cannot contain " ILLEGAL_COOKIE_CHARACTER_PRINT);
-                return nullptr;
-            }
-            smart_str_appends(&buffer_, "; domain=");
-            smart_str_append(&buffer_, domain);
+    if (domain && ZSTR_LEN(domain) > 0) {
+        if (strpbrk(ZSTR_VAL(domain), ILLEGAL_COOKIE_CHARACTER) != nullptr) {
+            php_swoole_error(E_WARNING, "The domain option cannot contain " ILLEGAL_COOKIE_CHARACTER_PRINT);
+            return nullptr;
         }
+        smart_str_appends(&buffer_, "; domain=");
+        smart_str_append(&buffer_, domain);
+    }
 
-        if (secure) {
-            smart_str_appends(&buffer_, "; secure");
-        }
+    if (secure) {
+        smart_str_appends(&buffer_, "; secure");
+    }
 
-        if (httpOnly) {
-            smart_str_appends(&buffer_, "; HttpOnly");
-        }
+    if (httpOnly) {
+        smart_str_appends(&buffer_, "; HttpOnly");
+    }
 
-        if (sameSite && ZSTR_LEN(sameSite) > 0) {
-            smart_str_appends(&buffer_, "; SameSite=");
-            smart_str_append(&buffer_, sameSite);
-        }
+    if (sameSite && ZSTR_LEN(sameSite) > 0) {
+        smart_str_appends(&buffer_, "; SameSite=");
+        smart_str_append(&buffer_, sameSite);
+    }
 
-        if (priority && ZSTR_LEN(priority) > 0) {
-            smart_str_appends(&buffer_, "; Priority=");
-            smart_str_append(&buffer_, priority);
-        }
+    if (priority && ZSTR_LEN(priority) > 0) {
+        smart_str_appends(&buffer_, "; Priority=");
+        smart_str_append(&buffer_, priority);
+    }
 
-        if (partitioned) {
-            smart_str_appends(&buffer_, "; Partitioned");
-        }
+    if (partitioned) {
+        smart_str_appends(&buffer_, "; Partitioned");
     }
 
     return smart_str_extract(&buffer_);
@@ -317,7 +318,7 @@ void HttpCookie::reset() {
         add_assoc_string(return_value, #field, "");                                                                    \
     }
 
-void HttpCookie::toArray(zval *return_value) {
+void HttpCookie::toArray(zval *return_value) const {
     array_init(return_value);
 
     HTTP_COOKIE_ADD_STR_TO_ARRAY(name);
@@ -353,6 +354,11 @@ static PHP_METHOD(swoole_http_cookie, __construct) {
     zend_string *field;                                                                                                \
     HttpCookie *cookie = php_swoole_http_get_cooke_safety(ZEND_THIS);                                                  \
                                                                                                                        \
+    if (UNEXPECTED(!cookie)) {                                                                                         \
+        zend_throw_error(nullptr, "Swoole\\Http\\Cookie is not initialized");                                          \
+        RETURN_THROWS();                                                                                               \
+    }                                                                                                                  \
+                                                                                                                       \
     ZEND_PARSE_PARAMETERS_START(1, 1)                                                                                  \
     Z_PARAM_STR(field)                                                                                                 \
     ZEND_PARSE_PARAMETERS_END();                                                                                       \
@@ -363,6 +369,11 @@ static PHP_METHOD(swoole_http_cookie, __construct) {
 #define PHP_METHOD_HTTP_COOKIE_WITH_BOOL(field)                                                                        \
     zend_bool field = false;                                                                                           \
     HttpCookie *cookie = php_swoole_http_get_cooke_safety(ZEND_THIS);                                                  \
+                                                                                                                       \
+    if (UNEXPECTED(!cookie)) {                                                                                         \
+        zend_throw_error(nullptr, "Swoole\\Http\\Cookie is not initialized");                                          \
+        RETURN_THROWS();                                                                                               \
+    }                                                                                                                  \
                                                                                                                        \
     ZEND_PARSE_PARAMETERS_START(0, 1)                                                                                  \
     Z_PARAM_OPTIONAL                                                                                                   \
@@ -383,6 +394,10 @@ static PHP_METHOD(swoole_http_cookie, withValue) {
 static PHP_METHOD(swoole_http_cookie, withExpires) {
     zend_long expires = 0;
     HttpCookie *cookie = php_swoole_http_get_cooke_safety(ZEND_THIS);
+    if (UNEXPECTED(!cookie)) {
+        zend_throw_error(nullptr, "Swoole\\Http\\Cookie is not initialized");
+        RETURN_THROWS();
+    }
 
     ZEND_PARSE_PARAMETERS_START(0, 1)
     Z_PARAM_OPTIONAL
@@ -423,6 +438,9 @@ static PHP_METHOD(swoole_http_cookie, withPartitioned) {
 
 static PHP_METHOD(swoole_http_cookie, toString) {
     auto cookie = php_swoole_http_get_cooke_safety(ZEND_THIS);
+    if (UNEXPECTED(!cookie)) {
+        RETURN_FALSE;
+    }
     auto cookie_str = cookie->toString();
     if (!cookie_str) {
         cookie->reset();
@@ -432,9 +450,18 @@ static PHP_METHOD(swoole_http_cookie, toString) {
 }
 
 static PHP_METHOD(swoole_http_cookie, toArray) {
-    php_swoole_http_get_cooke_safety(ZEND_THIS)->toArray(return_value);
+    auto cookie = php_swoole_http_get_cooke_safety(ZEND_THIS);
+    if (UNEXPECTED(!cookie)) {
+        zend_throw_error(nullptr, "Swoole\\Http\\Cookie is not initialized");
+        RETURN_THROWS();
+    }
+    cookie->toArray(return_value);
 }
 
 static PHP_METHOD(swoole_http_cookie, reset) {
-    php_swoole_http_get_cooke_safety(ZEND_THIS)->reset();
+    auto cookie = php_swoole_http_get_cooke_safety(ZEND_THIS);
+    if (UNEXPECTED(!cookie)) {
+        return;
+    }
+    cookie->reset();
 }

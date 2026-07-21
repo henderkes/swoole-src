@@ -31,11 +31,6 @@ PHP_ARG_ENABLE([sockets],
   [AS_HELP_STRING([--enable-sockets],
     [Do you have sockets extension?])], [no], [no])
 
-PHP_ARG_ENABLE([openssl],
-  [enable openssl support],
-  [AS_HELP_STRING([--enable-openssl],
-    [Use openssl])], [no], [no])
-
 PHP_ARG_ENABLE([swoole],
   [swoole support],
   [AS_HELP_STRING([--enable-swoole],
@@ -55,11 +50,21 @@ PHP_ARG_ENABLE([iouring],
   [enable io-uring support],
   [AS_HELP_STRING([--enable-iouring],
     [Enable io-uring])], [no], [no])
+    
+PHP_ARG_WITH([liburing_dir],
+  [dir of liburing],
+  [AS_HELP_STRING([[--with-liburing-dir[=DIR]]],
+    [Include liburing support (requires liburing >= 2.13)])], [no], [no])
+    
+PHP_ARG_ENABLE([uring_socket],
+  [enable uring_socket support],
+  [AS_HELP_STRING([--enable-uring-socket],
+    [Enable iouring socket support])], [no], [no])
 
 PHP_ARG_WITH([openssl_dir],
   [dir of openssl],
   [AS_HELP_STRING([[--with-openssl-dir[=DIR]]],
-    [Include OpenSSL support (requires OpenSSL >= 1.0.2)])], [no], [no])
+    [Include OpenSSL support (requires OpenSSL >= 1.1.0)])], [no], [no])
 
 PHP_ARG_ENABLE([brotli],
   [enable brotli support],
@@ -106,6 +111,23 @@ PHP_ARG_ENABLE([swoole-pgsql],
   [AS_HELP_STRING([--enable-swoole-pgsql],
     [Enable postgresql support])], [no], [no])
 
+PHP_ARG_WITH([swoole-firebird],
+  [whether to enable firebird build flags],
+  [AS_HELP_STRING([[--with-swoole-firebird[=DIR]]],
+    [PDO: Async Firebird support. DIR is the Firebird base install directory
+    [/opt/firebird]])], [no], [no])
+
+PHP_ARG_WITH([swoole-ssh2],
+  [whether to enable ssh2 support],
+  [AS_HELP_STRING([[--with-swoole-ssh2[=DIR]]],
+    [Enable Async ssh2 support. DIR is the libssh2 base install directory
+    [/usr]])], [no], [no])
+
+PHP_ARG_ENABLE([swoole-ftp],
+  [whether to enable Async FTP support],
+  [AS_HELP_STRING([--enable-swoole-ftp],
+    [Enable Async FTP support])], [no], [no])
+
 PHP_ARG_ENABLE([thread-context],
   [whether to enable thread context],
   [AS_HELP_STRING([--enable-thread-context],
@@ -119,7 +141,8 @@ PHP_ARG_ENABLE([swoole-thread],
 PHP_ARG_ENABLE([swoole-stdext],
   [whether to enable swoole stdext support],
   [AS_HELP_STRING([--enable-swoole-stdext],
-    [Enable swoole stdext support([Experimental] This module is only used for swoole-cli. If you are unsure which feature you need, keep it disabled)])], [no], [no])
+    [Enable swoole stdext support("[Experimental] This module is only used for swoole-cli.
+     If you are unsure which feature you need, keep it disabled")])], [no], [no])
 
 PHP_ARG_ENABLE([swoole-coro-time],
   [whether to enable coroutine execution time ],
@@ -227,8 +250,7 @@ AC_DEFUN([AC_SWOOLE_HAVE_FUTEX],
         #include <unistd.h>
     ]], [[
         int futex_addr;
-        int val1;
-        syscall(SYS_futex, &futex_addr, val1, NULL, NULL, 0);
+        syscall(SYS_futex, &futex_addr, FUTEX_WAIT, NULL, NULL, 0);
     ]])],[
         AC_DEFINE([HAVE_FUTEX], 1, [have FUTEX?])
         AC_MSG_RESULT([yes])
@@ -387,6 +409,22 @@ AC_DEFUN([AC_SWOOLE_CHECK_SOCKETS], [
     fi
 ])
 
+AC_DEFUN([AC_SWOOLE_HAVE_MSGQUEUE],
+[
+    AC_MSG_CHECKING([for sysv message queue])
+    AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[
+        #include <sys/ipc.h>
+        #include <sys/msg.h>
+    ]], [[
+        msgget(0x9501, IPC_CREAT);
+    ]])],[
+        AC_DEFINE([HAVE_MSGQUEUE], 1, [have sysv message queue?])
+        AC_MSG_RESULT([yes])
+    ],[
+        AC_MSG_RESULT([no])
+    ])
+])
+
 AC_MSG_CHECKING([if compiling with clang])
 AC_COMPILE_IFELSE([
     AC_LANG_PROGRAM([], [[
@@ -425,6 +463,8 @@ if test "$PHP_SWOOLE" != "no"; then
     AC_CHECK_LIB(pthread, pthread_rwlock_init, AC_DEFINE(HAVE_RWLOCK, 1, [have pthread_rwlock_init]))
     AC_CHECK_LIB(pthread, pthread_spin_lock, AC_DEFINE(HAVE_SPINLOCK, 1, [have pthread_spin_lock]))
     AC_CHECK_LIB(pthread, pthread_mutex_timedlock, AC_DEFINE(HAVE_MUTEX_TIMEDLOCK, 1, [have pthread_mutex_timedlock]))
+    AC_CHECK_LIB(pthread, pthread_rwlock_timedrdlock, AC_DEFINE(HAVE_RWLOCK_TIMEDRDLOCK, 1, [have pthread_rwlock_timedrdlock]))
+    AC_CHECK_LIB(pthread, pthread_rwlock_timedwrlock, AC_DEFINE(HAVE_RWLOCK_TIMEDWRLOCK, 1, [have pthread_rwlock_timedwrlock]))
     AC_CHECK_LIB(pthread, pthread_barrier_init, AC_DEFINE(HAVE_PTHREAD_BARRIER, 1, [have pthread_barrier_init]))
     AC_CHECK_LIB(pthread, pthread_mutexattr_setpshared, AC_DEFINE(HAVE_PTHREAD_MUTEXATTR_SETPSHARED, 1, [have pthread_mutexattr_setpshared]))
     AC_CHECK_LIB(pthread, pthread_mutexattr_setrobust, AC_DEFINE(HAVE_PTHREAD_MUTEXATTR_SETROBUST, 1, [have pthread_mutexattr_setrobust]))
@@ -445,6 +485,7 @@ if test "$PHP_SWOOLE" != "no"; then
         AX_CHECK_COMPILE_FLAG(-Wlogical-op-parentheses,         _MAINTAINER_CFLAGS="$_MAINTAINER_CFLAGS -Wlogical-op-parentheses")
         AX_CHECK_COMPILE_FLAG(-Wloop-analysis,                  _MAINTAINER_CFLAGS="$_MAINTAINER_CFLAGS -Wloop-analysis")
         AX_CHECK_COMPILE_FLAG(-Wuninitialized,                  _MAINTAINER_CFLAGS="$_MAINTAINER_CFLAGS -Wuninitialized")
+        AX_CHECK_COMPILE_FLAG(-Wno-date-time,                   _MAINTAINER_CFLAGS="$_MAINTAINER_CFLAGS -Wno-date-time")
         AX_CHECK_COMPILE_FLAG(-Wno-missing-field-initializers,  _MAINTAINER_CFLAGS="$_MAINTAINER_CFLAGS -Wno-missing-field-initializers")
         AX_CHECK_COMPILE_FLAG(-Wno-sign-compare,                _MAINTAINER_CFLAGS="$_MAINTAINER_CFLAGS -Wno-sign-compare")
         AX_CHECK_COMPILE_FLAG(-Wno-unused-const-variable,       _MAINTAINER_CFLAGS="$_MAINTAINER_CFLAGS -Wno-unused-const-variable")
@@ -539,6 +580,9 @@ install following package to obtain them:
 EOF
             AC_MSG_ERROR([postgresql support needs libpq libraries to build])
         ])
+
+        AC_CHECK_LIB(pq, PQsendClosePrepared, AC_DEFINE([HAVE_PQCLOSEPREPARED], [1], [Define to 1 if libpq has the 'PQsendClosePrepared' function (PostgreSQL 17 or later).]), [])
+
         LIBS="$_libpq_saved_libs"
 
         dnl FIXME: this should be SWOOLE_CFLAGS="$SWOOLE_CFLAGS $LIBPQ_CFLAGS"
@@ -932,6 +976,106 @@ EOF
     fi
     dnl sqlite stop
 
+    dnl firebird start
+
+    if test "$PHP_SWOOLE_FIREBIRD" != "no"; then
+        if test "$PHP_PDO" = "no" && test "$ext_shared" = "no"; then
+            AC_MSG_ERROR([PDO is not enabled! Add --enable-pdo to your configure line.])
+        fi
+
+      AC_PATH_PROG([FB_CONFIG], [fb_config], [no])
+
+      if test -x "$FB_CONFIG" && test "$PHP_PDO_FIREBIRD" = "yes"; then
+        AC_MSG_CHECKING([for libfbconfig])
+        FB_CFLAGS=$($FB_CONFIG --cflags)
+        FB_LIBDIR=$($FB_CONFIG --libs)
+        FB_VERSION=$($FB_CONFIG --version)
+        AC_MSG_RESULT([version $FB_VERSION])
+        AS_VERSION_COMPARE([$FB_VERSION], [3.0],
+          [AC_MSG_ERROR([Firebird required version is at least 3.0])])
+        PHP_EVAL_LIBLINE([$FB_LIBDIR], [SWOOLE_SHARED_LIBADD])
+        PHP_EVAL_INCLINE([$FB_CFLAGS])
+      else
+        AS_VAR_IF([PHP_PDO_FIREBIRD], [yes], [
+          FIREBIRD_INCDIR=
+          FIREBIRD_LIBDIR=
+          FIREBIRD_LIBDIR_FLAG=
+        ], [
+          FIREBIRD_INCDIR=$PHP_PDO_FIREBIRD/include
+          FIREBIRD_LIBDIR=$PHP_PDO_FIREBIRD/$PHP_LIBDIR
+          FIREBIRD_LIBDIR_FLAG=-L$FIREBIRD_LIBDIR
+        ])
+
+        PHP_CHECK_LIBRARY([fbclient], [fb_get_master_interface],
+          [],
+          [AC_MSG_FAILURE([libfbclient not found.])],
+          [$FIREBIRD_LIBDIR_FLAG])
+        PHP_ADD_LIBRARY_WITH_PATH([fbclient],
+          [$FIREBIRD_LIBDIR],
+          [SWOOLE_SHARED_LIBADD])
+        PHP_ADD_INCLUDE([$FIREBIRD_INCDIR])
+      fi
+
+      PHP_CHECK_PDO_INCLUDES
+      AC_DEFINE(SW_USE_FIREBIRD, 1, [do we enable firebird coro support])
+    fi
+
+    dnl firebird stop
+
+
+    dnl ssh2 start
+
+    if test "$PHP_SWOOLE_SSH2" != "no"; then
+        SEARCH_PATH="/usr/local /usr"
+        SEARCH_FOR="/include/libssh2.h"
+        if test -r $PHP_SWOOLE_SSH2/$SEARCH_FOR; then # path given as parameter
+            SSH2_DIR=$PHP_SWOOLE_SSH2
+        else
+            AC_MSG_CHECKING([for ssh2 files in default path])
+            for i in $SEARCH_PATH ; do
+                if test -r $i/$SEARCH_FOR; then
+                    SSH2_DIR=$i
+                    AC_MSG_RESULT(found in $i)
+                fi
+            done
+        fi
+
+        if test -z "$SSH2_DIR"; then
+            AC_MSG_RESULT([not found])
+            AC_MSG_ERROR([The required libssh2 library was not found.
+                You can obtain that package from http://sourceforge.net/projects/libssh2/])
+        fi
+
+        PHP_ADD_INCLUDE($SSH2_DIR/include)
+
+        PHP_CHECK_LIBRARY(ssh2, libssh2_session_hostkey, [
+            PHP_ADD_LIBRARY_WITH_PATH(ssh2, $SSH2_DIR/lib, SWOOLE_SHARED_LIBADD)
+            AC_DEFINE(SW_HAVE_SSH2LIB, 1, [Have libssh2])
+        ],[
+            AC_MSG_ERROR([libssh2 version >= 1.2 not found])
+        ],[
+            -L$SSH2_DIR/lib -lm
+        ])
+
+        PHP_CHECK_LIBRARY(ssh2, libssh2_agent_init, [
+            AC_DEFINE(PHP_SSH2_AGENT_AUTH, 1, [Have libssh2 with ssh-agent support])
+        ],[
+            AC_MSG_WARN([libssh2 <= 1.2.3, ssh-agent subsystem support not enabled])
+        ],[
+            -L$SSH2_DIR/lib -lm
+        ])
+
+        PHP_CHECK_LIBRARY(ssh2, libssh2_session_set_timeout, [
+            AC_DEFINE(PHP_SSH2_SESSION_TIMEOUT, 1, [Have libssh2 with session timeout support])
+        ],[
+            AC_MSG_WARN([libssh2 < 1.2.9, session timeout support not enabled])
+        ],[
+            -L$SSH2_DIR/lib -lm
+        ])
+    fi
+
+    dnl ssh2 stop
+
     AC_CHECK_LIB(z, gzgets, [
         AC_DEFINE(SW_HAVE_ZLIB, 1, [have zlib])
         PHP_ADD_LIBRARY(z, 1, SWOOLE_SHARED_LIBADD)
@@ -1040,6 +1184,7 @@ EOF
     AC_SWOOLE_HAVE_UCONTEXT
     AC_SWOOLE_HAVE_VALGRIND
     AC_SWOOLE_CHECK_SOCKETS
+    AC_SWOOLE_HAVE_MSGQUEUE
     AC_SWOOLE_HAVE_BOOST_STACKTRACE
 
     AS_CASE([$host_os],
@@ -1054,16 +1199,43 @@ EOF
     CFLAGS="-Wall -pthread $CFLAGS"
     LDFLAGS="$LDFLAGS -lpthread"
 
-    if test "$PHP_IOURING" = "yes" && test "$SW_OS" = "LINUX"; then
-        PKG_CHECK_MODULES([URING], [liburing >= 2.0])
+	HAVE_CONFIG_IOURING_X="no"
+    if (test "$PHP_IOURING" = "yes" || test "$PHP_LIBURING_DIR" != "no") && test "$SW_OS" = "LINUX"; then
+        if test "$PHP_IOURING" != "no"; then
+            PKG_CHECK_MODULES([URING], [liburing >= 2.8])
+			PHP_EVAL_LIBLINE($URING_LIBS, SWOOLE_SHARED_LIBADD)
+            PHP_EVAL_INCLINE($URING_CFLAGS)
+        elif test "$PHP_LIBURING_DIR" != "no"; then
+            PHP_ADD_INCLUDE("${PHP_LIBURING_DIR}/include")
+            PHP_ADD_LIBRARY_WITH_PATH(uring, "${PHP_LIBURING_DIR}/${PHP_LIBDIR}")
+            PHP_ADD_LIBRARY(uring, 1, SWOOLE_SHARED_LIBADD)
+        fi
 
         AC_SWOOLE_HAVE_IOURING_STATX
-        AC_SWOOLE_HAVE_IOURING_FUTEX
-        AC_SWOOLE_HAVE_IOURING_FTRUNCATE
 
-        PHP_EVAL_LIBLINE($URING_LIBS, SWOOLE_SHARED_LIBADD)
-        PHP_EVAL_INCLINE($URING_CFLAGS)
+        KERNEL_MAJOR=`uname -r | awk -F '.' '{print $1}'`
+        KERNEL_MINOR=`uname -r | awk -F '.' '{print $2}'`
+
+        if (test $KERNEL_MAJOR -eq 6 && test $KERNEL_MINOR -ge 9); then
+            dnl IORING_OP_FTRUNCATE is available since 6.9
+            AC_SWOOLE_HAVE_IOURING_FTRUNCATE
+        fi
+
+        if (test $KERNEL_MAJOR -eq 6 && test $KERNEL_MINOR -ge 7); then
+            dnl IORING_OP_FUTEX_WAKE/IORING_OP_FUTEX_WAIT is available since 6.7
+            AC_SWOOLE_HAVE_IOURING_FUTEX
+        fi
+
+        HAVE_CONFIG_IOURING_X="yes"
         AC_DEFINE(SW_USE_IOURING, 1, [have io_uring])
+    fi
+
+    if test "$PHP_URING_SOCKET" != "no"; then
+        if test "$HAVE_CONFIG_IOURING_X" != "no"; then
+            AC_DEFINE(SW_USE_URING_SOCKET, 1, [enable io_uring socket support])
+        else
+            AC_MSG_ERROR([--enable-uring-socket requires io_uring. Please specify either --enable-iouring or --with-liburing-dir.])
+        fi
     fi
 
     dnl Check should we link to librt
@@ -1105,26 +1277,20 @@ EOF
         LDFLAGS="$LDFLAGS -z now"
     fi
 
-    if test "$PHP_OPENSSL" != "no" || test "$PHP_OPENSSL_DIR" != "no"; then
-        if test "$PHP_OPENSSL_DIR" != "no"; then
-            PHP_ADD_INCLUDE("${PHP_OPENSSL_DIR}/include")
-            PHP_ADD_LIBRARY_WITH_PATH(ssl, "${PHP_OPENSSL_DIR}/${PHP_LIBDIR}")
-
-            PHP_ADD_LIBRARY(ssl, 1, SWOOLE_SHARED_LIBADD)
-            PHP_ADD_LIBRARY(crypto, 1, SWOOLE_SHARED_LIBADD)
-        else
-            PKG_CHECK_MODULES([SSL], [libssl])
-            PHP_EVAL_LIBLINE($SSL_LIBS, SWOOLE_SHARED_LIBADD)
-            PHP_EVAL_INCLINE($SSL_CFLAGS)
-
-            PKG_CHECK_MODULES([CRYPTO], [libcrypto])
-            PHP_EVAL_LIBLINE($CRYPTO_LIBS, SWOOLE_SHARED_LIBADD)
-            PHP_EVAL_INCLINE($CRYPTO_CFLAGS)
-        fi
-
-        AC_DEFINE(SW_USE_OPENSSL, 1, [enable openssl support])
+    if test "$PHP_OPENSSL_DIR" != "no"; then
+        PHP_ADD_INCLUDE("${PHP_OPENSSL_DIR}/include")
+        PHP_ADD_LIBRARY_WITH_PATH(ssl, "${PHP_OPENSSL_DIR}/${PHP_LIBDIR}")
+        PHP_ADD_LIBRARY_WITH_PATH(crypto, "${PHP_OPENSSL_DIR}/${PHP_LIBDIR}")
+    else
+        PKG_CHECK_MODULES([SSL], [libssl])
+        PHP_EVAL_LIBLINE($SSL_LIBS, SWOOLE_SHARED_LIBADD)
+        PHP_EVAL_INCLINE($SSL_CFLAGS)
+        
+        PKG_CHECK_MODULES([CRYPTO], [libcrypto])
+        PHP_EVAL_LIBLINE($CRYPTO_LIBS, SWOOLE_SHARED_LIBADD)
+        PHP_EVAL_INCLINE($CRYPTO_CFLAGS)
     fi
-
+    
     if test "$PHP_NGHTTP2_DIR" != "no"; then
         PHP_ADD_INCLUDE("${PHP_NGHTTP2_DIR}/include")
         PHP_ADD_LIBRARY_WITH_PATH(nghttp2, "${PHP_NGHTTP2_DIR}/${PHP_LIBDIR}")
@@ -1154,10 +1320,6 @@ EOF
     swoole_source_file="${ext_src_files} ${lib_src_files}"
 
     swoole_source_file="$swoole_source_file \
-        thirdparty/php/curl/interface.cc \
-        thirdparty/php/curl/multi.cc \
-        thirdparty/php84/curl/interface.cc \
-        thirdparty/php84/curl/multi.cc \
         thirdparty/php/sockets/multicast.cc \
         thirdparty/php/sockets/sendrecvmsg.cc \
         thirdparty/php/sockets/conversions.cc \
@@ -1197,14 +1359,21 @@ EOF
     fi
 
     SW_PHP_VERSION_ID=`echo "${SW_PHP_VERSION}" | $AWK 'BEGIN { FS = "."; } { printf "%d", ([$]1 * 10 + [$]2); }'`
-
-    if test "$SW_PHP_VERSION_ID" = "82"; then
-        SW_PHP_THIRDPARTY_DIR="thirdparty/php81"
-    else
-        SW_PHP_THIRDPARTY_DIR="thirdparty/php${SW_PHP_VERSION_ID}"
-    fi
+    SW_PHP_THIRDPARTY_DIR="thirdparty/php${SW_PHP_VERSION_ID}"
 
     AC_MSG_NOTICE([php version: $SW_PHP_VERSION, version_id: $SW_PHP_VERSION_ID, thirdparty_dir: $SW_PHP_THIRDPARTY_DIR])
+
+    if test "$PHP_SWOOLE_CURL" != "no"; then
+        if test "$SW_PHP_VERSION_ID" -ge "84"; then
+            swoole_source_file="$swoole_source_file \
+                thirdparty/php84/curl/interface.cc \
+                thirdparty/php84/curl/multi.cc"
+        else
+            swoole_source_file="$swoole_source_file \
+                thirdparty/php/curl/interface.cc \
+                thirdparty/php/curl/multi.cc"
+        fi
+    fi
 
     if test "$PHP_SWOOLE_PGSQL" != "no"; then
         swoole_source_file="$swoole_source_file \
@@ -1218,8 +1387,8 @@ EOF
 
     if test "$PHP_SWOOLE_ORACLE" != "no"; then
         swoole_source_file="$swoole_source_file \
-            ${SW_PHP_THIRDPARTY_DIR}/pdo_oci/oci_driver.c \
-            ${SW_PHP_THIRDPARTY_DIR}/pdo_oci/oci_statement.c"
+            thirdparty/pdo_oci/oci_driver.c \
+            thirdparty/pdo_oci/oci_statement.c"
     fi
 
     if test "$PHP_SWOOLE_ODBC" != "no"; then
@@ -1230,12 +1399,41 @@ EOF
 
     if test "$PHP_SWOOLE_SQLITE" != "no"; then
         swoole_source_file="$swoole_source_file \
-            ${SW_PHP_THIRDPARTY_DIR}/pdo_sqlite/sqlite_driver.c \
-            ${SW_PHP_THIRDPARTY_DIR}/pdo_sqlite/sqlite_statement.c"
+            thirdparty/pdo_sqlite/sqlite_driver.c \
+            thirdparty/pdo_sqlite/sqlite_statement.c"
         if test "$SW_PHP_VERSION_ID" -ge "84"; then
             swoole_source_file="$swoole_source_file \
-                ${SW_PHP_THIRDPARTY_DIR}/pdo_sqlite/sqlite_sql_parser.c"
+                thirdparty/pdo_sqlite/sqlite_sql_parser.c"
         fi
+    fi
+
+    if test "$PHP_SWOOLE_FIREBIRD" != "no"; then
+        if test "$SW_PHP_VERSION_ID" -ge "85"; then
+            swoole_source_file="$swoole_source_file \
+                thirdparty/php85/pdo_firebird/firebird_driver.c \
+                thirdparty/php85/pdo_firebird/firebird_statement.c \
+                thirdparty/php85/pdo_firebird/pdo_firebird_utils.cpp"
+        else
+            swoole_source_file="$swoole_source_file \
+                thirdparty/php84/pdo_firebird/firebird_driver.c \
+                thirdparty/php84/pdo_firebird/firebird_statement.c \
+                thirdparty/php84/pdo_firebird/pdo_firebird_utils.cpp"
+        fi
+    fi
+
+    if test "$PHP_SWOOLE_SSH2" != "no"; then
+        swoole_source_file="$swoole_source_file \
+            thirdparty/php/ssh2/ssh2.cc \
+            thirdparty/php/ssh2/ssh2_fopen_wrappers.cc \
+            thirdparty/php/ssh2/ssh2_sftp.cc"
+    fi
+
+    if test "$PHP_SWOOLE_FTP" != "no"; then
+        AC_DEFINE(SW_HAVE_FTP_SSL, 1, [have swoole-ftp with SSL])
+        swoole_source_file="$swoole_source_file \
+            thirdparty/php84/ftp/ftp.c \
+            thirdparty/php84/ftp/php_ftp.c"
+        AC_DEFINE(SW_HAVE_FTP, 1, [have swoole-ftp])
     fi
 
     SW_ASM_DIR="thirdparty/boost/asm/"
@@ -1363,7 +1561,7 @@ EOF
 
     PHP_REQUIRE_CXX()
 
-    CXXFLAGS="$CXXFLAGS -Wall -Wno-unused-function -Wno-deprecated -Wno-deprecated-declarations"
+    CXXFLAGS="$CXXFLAGS -Wall -Wno-date-time -Wno-unused-function -Wno-deprecated -Wno-deprecated-declarations"
 
     if test "$SW_OS" = "CYGWIN" || test "$SW_OS" = "MINGW"; then
         CXXFLAGS="$CXXFLAGS -std=gnu++14"
@@ -1391,29 +1589,24 @@ EOF
     PHP_ADD_BUILD_DIR($ext_builddir/thirdparty/php/sockets)
     PHP_ADD_BUILD_DIR($ext_builddir/thirdparty/php/standard)
     PHP_ADD_BUILD_DIR($ext_builddir/thirdparty/php/curl)
+    PHP_ADD_BUILD_DIR($ext_builddir/thirdparty/php/ssh2)
+    PHP_ADD_BUILD_DIR($ext_builddir/thirdparty/pdo_oci)
+    PHP_ADD_BUILD_DIR($ext_builddir/thirdparty/pdo_sqlite)
     PHP_ADD_BUILD_DIR($ext_builddir/thirdparty/php84/curl)
+    PHP_ADD_BUILD_DIR($ext_builddir/thirdparty/php84/pdo_firebird)
+    PHP_ADD_BUILD_DIR($ext_builddir/thirdparty/php85/pdo_firebird)
     PHP_ADD_BUILD_DIR($ext_builddir/thirdparty/llhttp)
+
     if test "$PHP_NGHTTP2_DIR" = "no"; then
         PHP_ADD_BUILD_DIR($ext_builddir/thirdparty/nghttp2)
     fi
     if test "$PHP_SWOOLE_PGSQL" != "no"; then
-        PHP_ADD_BUILD_DIR($ext_builddir/thirdparty/php81/pdo_pgsql)
-        PHP_ADD_BUILD_DIR($ext_builddir/thirdparty/php83/pdo_pgsql)
-        PHP_ADD_BUILD_DIR($ext_builddir/thirdparty/php84/pdo_pgsql)
+        PHP_ADD_BUILD_DIR($ext_builddir/${SW_PHP_THIRDPARTY_DIR}/pdo_pgsql)
     fi
     if test "$PHP_SWOOLE_ODBC" != "no"; then
-        PHP_ADD_BUILD_DIR($ext_builddir/thirdparty/php81/pdo_odbc)
-        PHP_ADD_BUILD_DIR($ext_builddir/thirdparty/php83/pdo_odbc)
-        PHP_ADD_BUILD_DIR($ext_builddir/thirdparty/php84/pdo_odbc)
+        PHP_ADD_BUILD_DIR($ext_builddir/${SW_PHP_THIRDPARTY_DIR}/pdo_odbc)
     fi
-    if test "$PHP_SWOOLE_ORACLE" != "no"; then
-        PHP_ADD_BUILD_DIR($ext_builddir/thirdparty/php81/pdo_oci)
-        PHP_ADD_BUILD_DIR($ext_builddir/thirdparty/php83/pdo_oci)
-        PHP_ADD_BUILD_DIR($ext_builddir/thirdparty/php84/pdo_oci)
-    fi
-    if test "$PHP_SWOOLE_SQLITE" != "no"; then
-        PHP_ADD_BUILD_DIR($ext_builddir/thirdparty/php81/pdo_sqlite)
-        PHP_ADD_BUILD_DIR($ext_builddir/thirdparty/php83/pdo_sqlite)
-        PHP_ADD_BUILD_DIR($ext_builddir/thirdparty/php84/pdo_sqlite)
+    if test "$PHP_SWOOLE_FTP" != "no"; then
+        PHP_ADD_BUILD_DIR($ext_builddir/thirdparty/php84/ftp)
     fi
 fi

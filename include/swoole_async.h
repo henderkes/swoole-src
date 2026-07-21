@@ -18,8 +18,9 @@
 
 #pragma once
 
+#include "swoole_socket.h"
+
 #include <vector>
-#include <string>
 
 #ifndef O_DIRECT
 #define O_DIRECT 040000
@@ -57,7 +58,7 @@ struct AsyncEvent {
     void (*handler)(AsyncEvent *event);
     void (*callback)(AsyncEvent *event);
 
-    bool catch_error() {
+    bool catch_error() const {
         return (error == SW_ERROR_AIO_TIMEOUT || error == SW_ERROR_AIO_CANCELED);
     }
 };
@@ -90,7 +91,7 @@ struct GetaddrinfoRequest : public AsyncRequest {
 class AsyncThreads {
   public:
     size_t task_num = 0;
-    Pipe *pipe = nullptr;
+    SocketPair *pipe = nullptr;
     std::shared_ptr<async::ThreadPool> pool;
     network::Socket *read_socket = nullptr;
     network::Socket *write_socket = nullptr;
@@ -98,15 +99,26 @@ class AsyncThreads {
     AsyncThreads();
     ~AsyncThreads();
 
-    size_t get_task_num() {
+    size_t get_task_num() const {
         return task_num;
     }
 
     size_t get_queue_size() const;
     size_t get_worker_num() const;
+    size_t get_idle_worker_num() const;
+    size_t get_pending_release_worker_num() const;
+    size_t get_peak_worker_num() const;
+    size_t get_created_worker_num() const;
+    size_t get_released_worker_num() const;
+    size_t get_scale_up_count() const;
+    size_t get_scale_down_count() const;
     void notify_one() const;
 
     static int callback(Reactor *reactor, Event *event);
+
+  private:
+    AsyncEvent *completed_events[SW_AIO_EVENT_NUM] = {};
+    size_t completed_event_bytes = 0;
 };
 
 namespace async {

@@ -14,7 +14,6 @@
   +----------------------------------------------------------------------+
 */
 
-#include "swoole_api.h"
 #include "swoole_memory.h"
 #include "swoole_socket.h"
 #include "swoole_string.h"
@@ -24,9 +23,6 @@
 #include "swoole_util.h"
 #include "swoole_process_pool.h"
 #include "swoole_client.h"
-
-#include <pwd.h>
-#include <grp.h>
 
 SW_THREAD_LOCAL swoole::WorkerGlobal SwooleWG = {};
 
@@ -40,6 +36,7 @@ static inline swReturnCode catch_system_error(int error) {
     case SW_SUCCESS:
     case EAGAIN:
     case EINTR:
+    case ETIMEDOUT:
         return SW_CONTINUE;
     default:
         return SW_ERROR;
@@ -55,6 +52,12 @@ static inline void worker_end_callback() {
  * Process manager
  */
 int ProcessPool::create(uint32_t _worker_num, key_t _msgqueue_key, swIPCMode _ipc_mode) {
+#ifndef HAVE_MSGQUEUE
+    if (_ipc_mode == SW_IPC_MSGQUEUE) {
+        swoole_warning("current platform does not support `sysvmsg`");
+        return SW_ERR;
+    }
+#endif
     worker_num = _worker_num;
     /**
      * Shared memory is used here
@@ -132,14 +135,14 @@ int ProcessPool::create_message_bus() {
         swoole_error_log(SW_LOG_WARNING, SW_ERROR_WRONG_OPERATION, "the message bus has been created");
         return SW_ERR;
     }
-    auto *msg_id = static_cast<sw_atomic_long_t *>(sw_mem_pool()->alloc(sizeof(sw_atomic_long_t)));
-    if (msg_id == nullptr) {
+    message_bus_msg_id = static_cast<sw_atomic_long_t *>(sw_mem_pool()->alloc(sizeof(sw_atomic_long_t)));
+    if (message_bus_msg_id == nullptr) {
         swoole_sys_warning("malloc[1] failed");
         return SW_ERR;
     }
-    *msg_id = 1;
+    *message_bus_msg_id = 1;
     message_bus = new MessageBus();
-    message_bus->set_id_generator([msg_id]() { return sw_atomic_fetch_add(msg_id, 1); });
+    message_bus->set_id_generator([this]() { return sw_atomic_fetch_add(message_bus_msg_id, 1); });
     size_t ipc_max_size;
 #ifndef __linux__
     ipc_max_size = SW_IPC_MAX_SIZE;
@@ -151,10 +154,14 @@ int ProcessPool::create_message_bus() {
     if (workers[0].pipe_master->get_option(SOL_SOCKET, SO_SNDBUF, &bufsize) != 0) {
         bufsize = SW_IPC_MAX_SIZE;
     }
-    ipc_max_size = SW_MIN(bufsize, SW_IPC_BUFFER_MAX_SIZE) - SW_DGRAM_HEADER_SIZE;
+    ipc_max_size = SW_MIN(bufsize, SW_IPC_BUFFER_MAX_SIZE);
 #endif
     message_bus->set_buffer_size(ipc_max_size);
     if (!message_bus->alloc_buffer()) {
+        delete message_bus;
+        message_bus = nullptr;
+        sw_mem_pool()->free((void *) message_bus_msg_id);
+        message_bus_msg_id = nullptr;
         return SW_ERR;
     }
     return SW_OK;
@@ -194,7 +201,7 @@ int ProcessPool::listen(const char *host, int port, int backlog) const {
     return SW_OK;
 }
 
-void ProcessPool::set_protocol(ProtocolType _protocol_type) {
+void ProcessPool::set_protocol(swProtocolType _protocol_type) {
     switch (_protocol_type) {
     case SW_PROTOCOL_TASK:
         main_loop = run_with_task_protocol;
@@ -290,10 +297,16 @@ int ProcessPool::response(const char *data, uint32_t length) const {
         swoole_set_last_error(SW_ERROR_INVALID_PARAMS);
         return SW_ERR;
     }
-    return stream_info_->response_buffer->append(data, length);
+    stream_info_->response_buffer->append(data, length);
+    return SW_OK;
 }
 
 bool ProcessPool::send_message(WorkerId worker_id, const char *message, size_t l_message) const {
+    if (!is_worker_id_valid(worker_id)) {
+        swoole_set_last_error(SW_ERROR_INVALID_PARAMS);
+        return false;
+    }
+
     Worker *worker = get_worker(worker_id);
     if (message_bus) {
         SendData _task{};
@@ -313,23 +326,28 @@ int ProcessPool::push_message(const EventData *msg) const {
     return swoole_kill(master_pid, SIGIO);
 }
 
-int ProcessPool::push_message(uint8_t type, const void *data, size_t length) const {
+int ProcessPool::push_message(uint8_t _type, const void *data, size_t length) const {
     if (!message_box) {
         return SW_ERR;
     }
 
     EventData msg;
-    assert(length < sizeof(msg.data));
+    if (sw_unlikely((data == nullptr && length > 0) || length > sizeof(msg.data))) {
+        swoole_set_last_error(SW_ERROR_INVALID_PARAMS);
+        return SW_ERR;
+    }
 
     msg.info = {};
-    msg.info.type = type;
+    msg.info.type = _type;
     msg.info.len = length;
-    memcpy(msg.data, data, length);
+    if (length > 0) {
+        memcpy(msg.data, data, length);
+    }
 
     return push_message(&msg);
 }
 
-int ProcessPool::pop_message(void *data, size_t size) {
+int ProcessPool::pop_message(void *data, size_t size) const {
     if (!message_box) {
         return SW_ERR;
     }
@@ -366,7 +384,7 @@ swResultCode ProcessPool::dispatch(EventData *data, int *dst_worker_id) {
     return SW_OK;
 }
 
-swResultCode ProcessPool::dispatch_sync(const char *data, uint32_t len) {
+swResultCode ProcessPool::dispatch_sync(const char *data, uint32_t len) const {
     assert(use_socket);
 
     network::Client client(stream_info_->socket->socket_type, false);
@@ -469,12 +487,11 @@ bool ProcessPool::shutdown() {
 }
 
 pid_t ProcessPool::spawn(Worker *worker) {
+    map_->erase(worker->pid);
     pid_t pid = swoole_fork(0);
     int ret_code = 0;
 
-    switch (pid) {
-    // child
-    case 0:
+    if (pid == 0) {
         worker->init();
         worker->pid = getpid();
         swoole_set_worker_type(SW_WORKER);
@@ -497,21 +514,12 @@ pid_t ProcessPool::spawn(Worker *worker) {
             onWorkerStop(this, worker);
         }
         exit(ret_code);
-        break;
-    case -1:
-        swoole_sys_warning("fork() failed");
-        break;
-        // parent
-    default:
-        // remove old process
-        if (worker->pid) {
-            map_->erase(worker->pid);
-        }
+    } else {
         worker->pid = pid;
         // insert new process
         map_->emplace(std::make_pair(pid, worker));
-        break;
     }
+
     return pid;
 }
 
@@ -520,11 +528,11 @@ void ProcessPool::set_max_request(uint32_t _max_request, uint32_t _max_request_g
     max_request_grace = _max_request_grace;
 }
 
-bool ProcessPool::is_worker_running(Worker *worker) {
+bool ProcessPool::is_worker_running(Worker *worker) const {
     return running && !worker->is_shutdown() && !worker->has_exceeded_max_request();
 }
 
-void ProcessPool::at_worker_enter(Worker *worker) {
+void ProcessPool::at_worker_enter(Worker *worker) const {
     if (worker->pipe_worker) {
         worker->pipe_worker->dont_restart = 1;
     }
@@ -627,8 +635,12 @@ int ProcessPool::run_with_task_protocol(ProcessPool *pool, Worker *worker) {
 int ProcessPool::recv_packet(Reactor *reactor, Event *event) {
     auto *pool = static_cast<ProcessPool *>(reactor->ptr);
     ssize_t n = event->socket->read(pool->packet_buffer, pool->max_packet_size_);
-    if (n < 0 && errno != EINTR) {
-        swoole_sys_warning("failed to read(%d) pipe", event->fd);
+    if (sw_unlikely(n < 0)) {
+        if (errno != EINTR && errno != EAGAIN) {
+            swoole_sys_warning("failed to read(%d) pipe", event->fd);
+            return SW_ERR;
+        }
+        return SW_OK;
     }
     RecvData msg{};
     msg.info.reactor_id = -1;
@@ -840,17 +852,15 @@ Worker *ProcessPool::get_worker_by_pid(pid_t pid) const {
 }
 
 void ProcessPool::set_type(int _type) {
-    uint32_t i;
     type = _type;
-    for (i = 0; i < worker_num; i++) {
+    for (uint32_t i = 0; i < worker_num; i++) {
         workers[i].type = type;
     }
 }
 
 void ProcessPool::set_start_id(int _start_id) {
-    uint32_t i;
     start_id = _start_id;
-    for (i = 0; i < worker_num; i++) {
+    for (uint32_t i = 0; i < worker_num; i++) {
         workers[i].id = start_id + i;
     }
 }
@@ -917,11 +927,7 @@ int ProcessPool::wait() {
                 if (exit_worker == nullptr) {
                     continue;
                 }
-                pid_t new_pid = spawn(exit_worker);
-                if (new_pid < 0) {
-                    swoole_sys_warning("fork worker process failed");
-                    return SW_ERR;
-                }
+                spawn(exit_worker);
                 detached_workers.insert(worker_stop_msg.pid);
                 map_->erase(worker_stop_msg.pid);
             }
@@ -965,11 +971,8 @@ int ProcessPool::wait() {
                     onWorkerError(this, exit_worker, exit_status);
                 }
             }
-            pid_t new_pid = spawn(exit_worker);
-            if (new_pid < 0) {
-                swoole_sys_warning("Fork worker process failed");
-                return SW_ERR;
-            }
+
+            spawn(exit_worker);
             map_->erase(exit_status.get_pid());
             if (reload_task) {
                 reload_task->remove(exit_status.get_pid());
@@ -1017,7 +1020,6 @@ int ProcessPool::wait() {
         if (swoole_waitpid(worker->pid, &status, 0) < 0) {
             swoole_sys_warning("waitpid(%d) failed", worker->pid);
         }
-        break;
     }
     started = false;
 
@@ -1038,15 +1040,13 @@ void ProcessPool::destroy() {
     if (stream_info_) {
         if (stream_info_->socket) {
             unlink(stream_info_->socket_file);
-            sw_free((void *) stream_info_->socket_file);
+            sw_free(stream_info_->socket_file);
         }
         if (stream_info_->socket) {
             stream_info_->socket->free();
             stream_info_->socket = nullptr;
         }
-        if (stream_info_->response_buffer) {
-            delete stream_info_->response_buffer;
-        }
+        delete stream_info_->response_buffer;
         delete stream_info_;
         stream_info_ = nullptr;
     }
@@ -1070,6 +1070,10 @@ void ProcessPool::destroy() {
         delete message_bus;
         message_bus = nullptr;
     }
+    if (message_bus_msg_id) {
+        sw_mem_pool()->free((void *) message_bus_msg_id);
+        message_bus_msg_id = nullptr;
+    }
 
     sw_mem_pool()->free(workers);
 }
@@ -1087,43 +1091,6 @@ void Worker::set_max_request(uint32_t max_request, uint32_t max_request_grace) {
         max_request += swoole_system_random(1, max_request_grace);
     }
     SwooleWG.max_request = max_request;
-}
-
-void Worker::set_isolation(const std::string &group_, const std::string &user_, const std::string &chroot_) {
-    group *_group = nullptr;
-    passwd *_passwd = nullptr;
-    // get group info
-    if (!group_.empty()) {
-        _group = getgrnam(group_.c_str());
-        if (!_group) {
-            swoole_warning("get group [%s] info failed", group_.c_str());
-        }
-    }
-    // get user info
-    if (!user_.empty()) {
-        _passwd = getpwnam(user_.c_str());
-        if (!_passwd) {
-            swoole_warning("get user [%s] info failed", user_.c_str());
-        }
-    }
-    // set process group
-    if (_group && setgid(_group->gr_gid) < 0) {
-        swoole_sys_warning("setgid to [%s] failed", group_.c_str());
-    }
-    // set process user
-    if (_passwd && setuid(_passwd->pw_uid) < 0) {
-        swoole_sys_warning("setuid to [%s] failed", user_.c_str());
-    }
-    // chroot
-    if (!chroot_.empty()) {
-        if (::chroot(chroot_.c_str()) == 0) {
-            if (chdir("/") < 0) {
-                swoole_sys_warning("chdir('/') failed");
-            }
-        } else {
-            swoole_sys_warning("chroot('%s') failed", chroot_.c_str());
-        }
-    }
 }
 
 bool Worker::has_exceeded_max_request() const {
@@ -1174,7 +1141,7 @@ ssize_t Worker::send_pipe_message(const void *buf, size_t n, int flags) const {
     }
 }
 
-void Worker::report_error(const ExitStatus &exit_status) {
+void Worker::report_error(const ExitStatus &exit_status) const {
     swoole_warning("worker(pid=%d, id=%d) abnormal exit, status=%d, signal=%d"
                    "%s",
                    exit_status.get_pid(),
@@ -1186,6 +1153,10 @@ void Worker::report_error(const ExitStatus &exit_status) {
 
 void ReloadTask::add_workers(Worker *list, size_t n) {
     SW_LOOP_N(n) {
+        if (list[i].pid <= 0) {
+            swoole_warning("skip invalid worker(pid=%d, id=%d) for reload", list[i].pid, list[i].id);
+            continue;
+        }
         workers[list[i].pid] = &list[i];
         kill_queue.push(list[i].pid);
     }
@@ -1216,20 +1187,20 @@ ReloadTask::~ReloadTask() {
 }
 
 void ReloadTask::kill_all(int signal_number) {
-    for (auto &kv : workers) {
-        if (swoole_kill(kv.first, signal_number) < 0) {
+    for (auto iter = workers.begin(); iter != workers.end();) {
+        if (swoole_kill(iter->first, signal_number) < 0) {
             if (errno == ECHILD || errno == ESRCH) {
+                iter = workers.erase(iter);
                 continue;
             }
-            swoole_sys_warning("kill(%d, SIGTERM) [%d] failed", kv.first, kv.second->id);
-        } else {
-            swoole_warning("force kill worker process(pid=%d, id=%d)", kv.first, kv.second->id);
+            swoole_sys_warning("failed to kill(%d, %d) worker#[%d]", iter->first, signal_number, iter->second->id);
+        } else if (signal_number == SIGKILL) {
+            swoole_warning("force kill worker process(pid=%d, id=%d)", iter->first, iter->second->id);
         }
+        iter++;
     }
 
-    while (!kill_queue.empty()) {
-        kill_queue.pop();
-    }
+    clear_queue();
 }
 
 void ReloadTask::kill_one(int signal_number) {
@@ -1245,9 +1216,15 @@ void ReloadTask::kill_one(int signal_number) {
                 workers.erase(iter);
                 continue;
             }
-            swoole_sys_warning("kill(%d, SIGTERM) [%d] failed", pid, iter->second->id);
+            swoole_sys_warning("kill(%d, %d) [%d] failed", pid, signal_number, iter->second->id);
         }
         break;
+    }
+}
+
+void ReloadTask::clear_queue() {
+    while (!kill_queue.empty()) {
+        kill_queue.pop();
     }
 }
 }  // namespace swoole

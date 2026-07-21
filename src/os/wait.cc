@@ -13,18 +13,23 @@
   | Author: Tianfeng Han  <rango@swoole.com>                             |
   +----------------------------------------------------------------------+
 */
-#include "swoole.h"
-#include "swoole_api.h"
+
 #include "swoole_process_pool.h"
 #include "swoole_coroutine.h"
+#include "swoole_coroutine_api.h"
 #include "swoole_coroutine_system.h"
+#include "swoole_iouring.h"
 #include "swoole_signal.h"
 
 #include <list>
 #include <unordered_map>
 
-using namespace swoole;
+using swoole::Coroutine;
+using swoole::Reactor;
 using swoole::coroutine::System;
+#if SW_USE_IOURING
+using swoole::Iouring;
+#endif
 
 struct WaitTask {
     Coroutine *co;
@@ -54,8 +59,9 @@ static void signal_handler(int signo) {
         }
 
         WaitTask *task = nullptr;
-        if (waitpid_map.find(exit_status.get_pid()) != waitpid_map.end()) {
-            task = waitpid_map[exit_status.get_pid()];
+        auto iter = waitpid_map.find(exit_status.get_pid());
+        if (iter != waitpid_map.end()) {
+            task = iter->second;
         } else if (!wait_list.empty()) {
             task = wait_list.front();
         } else {
@@ -88,28 +94,27 @@ static void signal_init() {
     }
 }
 
+#if SW_USE_IOURING
+static pid_t iouring_waitpid(pid_t _pid, int *_stat_loc, int _options, double timeout = -1) {
+    auto rs = Iouring::waitpid(_pid, _stat_loc, _options, timeout);
+    if (rs < 0) {
+        swoole_set_last_error(errno);
+    }
+    return rs;
+}
+#endif
+
 pid_t System::wait(int *_stat_loc, double timeout) {
     return System::waitpid(-1, _stat_loc, 0, timeout);
-}
-
-pid_t System::waitpid_safe(pid_t _pid, int *_stat_loc, int _options) {
-    if (sw_unlikely(SwooleTG.reactor == nullptr || !Coroutine::get_current() || (_options & WNOHANG))) {
-        return ::waitpid(_pid, _stat_loc, _options);
-    }
-
-    pid_t retval;
-    auto success = wait_for([_pid, &retval, _stat_loc]() -> bool {
-        retval = ::waitpid(_pid, _stat_loc, WNOHANG);
-        return retval != 0;
-    });
-
-    return success ? retval : -1;
 }
 
 /**
  * @error: errno & swoole_get_last_error()
  */
 pid_t System::waitpid(pid_t _pid, int *_stat_loc, int _options, double timeout) {
+#if SW_USE_IOURING
+    return iouring_waitpid(_pid, _stat_loc, _options, timeout);
+#endif
     if (_pid < 0) {
         if (!child_processes.empty()) {
             auto i = child_processes.begin();
@@ -128,14 +133,14 @@ pid_t System::waitpid(pid_t _pid, int *_stat_loc, int _options, double timeout) 
     }
 
     if (sw_unlikely(SwooleTG.reactor == nullptr || !Coroutine::get_current() || (_options & WNOHANG))) {
-        return ::waitpid(_pid, _stat_loc, _options);
+        return ::sw_waitpid(_pid, _stat_loc, _options);
     }
 
     /* try once if failed to init the task, and must register SIGCHLD before try waitpid, or may lose the SIGCHLD
      */
     WaitTask task;
     signal_init();
-    task.pid = ::waitpid(_pid, _stat_loc, _options | WNOHANG);
+    task.pid = ::sw_waitpid(_pid, _stat_loc, _options | WNOHANG);
     if (task.pid != 0) {
         return task.pid;
     }
@@ -193,7 +198,7 @@ pid_t swoole_coroutine_waitpid(pid_t _pid, int *_stat_loc, int _options) {
 pid_t swoole_waitpid(pid_t _pid, int *_stat_loc, int _options) {
     pid_t retval;
     SW_LOOP {
-        retval = waitpid(_pid, _stat_loc, _options);
+        retval = sw_waitpid(_pid, _stat_loc, _options);
         if (!(retval < 0 && errno == EINTR)) {
             break;
         }

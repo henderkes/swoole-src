@@ -21,6 +21,7 @@
 #include "swoole_client.h"
 #include "swoole_mqtt.h"
 #include "swoole_redis.h"
+#include "swoole_ssl.h"
 
 using swoole::http_server::Request;
 using swoole::network::Address;
@@ -29,6 +30,7 @@ using swoole::network::Socket;
 namespace swoole {
 
 ListenPort::ListenPort(Server *server) {
+    object_id = 0;
     protocol.package_length_type = 'N';
     protocol.package_length_size = 4;
     protocol.package_body_offset = 4;
@@ -39,8 +41,6 @@ ListenPort::ListenPort(Server *server) {
 
     protocol.private_data_2 = server;
 }
-
-#ifdef SW_USE_OPENSSL
 
 bool ListenPort::ssl_add_sni_cert(const std::string &name, const std::shared_ptr<SSLContext> &ctx) {
     if (!ssl_context_create(ctx.get())) {
@@ -175,7 +175,6 @@ bool ListenPort::ssl_context_create(SSLContext *context) const {
     }
     return true;
 }
-#endif
 
 int ListenPort::listen() {
     // listen stream socket
@@ -270,7 +269,7 @@ void ListenPort::init_protocol() {
             protocol.get_package_length = http2::get_frame_length;
             protocol.onPackage = Server::dispatch_task;
         } else if (open_websocket_protocol) {
-            protocol.package_length_size = SW_WEBSOCKET_MESSAGE_HEADER_SIZE;
+            protocol.package_length_size = SW_WEBSOCKET_FRAME_HEADER_SIZE;
             protocol.get_package_length = websocket::get_package_length;
             protocol.onPackage = websocket::dispatch_frame;
         }
@@ -653,8 +652,8 @@ _parse:
                                  CLIENT_INFO_ARGS);
                 goto _too_large;
             }
-            if (buffer->length == buffer->size && !buffer->extend(request_length)) {
-                goto _unavailable;
+            if (buffer->length == buffer->size) {
+                buffer->extend(request_length);
             }
             goto _recv_data;
         } else {
@@ -677,24 +676,22 @@ _parse:
             goto _too_large;
         }
 
-        if (request_length > buffer->size && !buffer->extend(request_length)) {
-            goto _unavailable;
+        if (request_length > buffer->size) {
+            buffer->extend(request_length);
         }
 
         if (buffer->length < request_length) {
-#ifdef SW_HTTP_100_CONTINUE
             // Expect: 100-continue
             if (request->has_expect_header()) {
                 _socket->send(SW_STRL(SW_HTTP_100_CONTINUE_PACKET), 0);
             } else {
                 swoole_trace_log(
                     SW_TRACE_SERVER,
-                    "PostWait: request->content_length=%d, buffer->length=%zu, request->header_length=%d\n",
-                    request->content_length,
-                    buffer_->length,
-                    request->header_length);
+                    "PostWait: request->content_length=%" PRIu64 ", buffer->length=%zu, request->header_length=%d\n",
+                    request->content_length_,
+                    buffer->length,
+                    request->header_length_);
             }
-#endif
             goto _recv_data;
         }
     }
@@ -773,7 +770,6 @@ int ListenPort::readable_callback_eof(Reactor *reactor, ListenPort *port, Event 
 }
 
 void ListenPort::close() {
-#ifdef SW_USE_OPENSSL
     if (ssl) {
         if (ssl_context) {
             ssl_context.reset();
@@ -782,7 +778,6 @@ void ListenPort::close() {
         delete dtls_sessions;
 #endif
     }
-#endif
 
     if (socket) {
         socket->free();
@@ -904,7 +899,7 @@ void ListenPort::close_socket() {
 }
 
 void ListenPort::destroy_http_request(Connection *conn) {
-    auto request = static_cast<Request *>(conn->object);
+    const auto request = static_cast<Request *>(conn->object);
     if (!request) {
         return;
     }

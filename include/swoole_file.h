@@ -16,12 +16,18 @@
 
 #pragma once
 
-#include "swoole.h"
 #include "swoole_string.h"
 
+#ifdef _WIN32
+// <sys/stat.h> is available on Windows MSVC, <fcntl.h> provides O_* flags
+// <sys/file.h> is NOT available on Windows; flock() is replaced by sw_flock
+#include <sys/stat.h>
+#include <fcntl.h>
+#else
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#endif
 
 namespace swoole {
 
@@ -47,6 +53,9 @@ class File {
         CREATE = O_CREAT,
         EXCL = O_EXCL,
         APPEND = O_APPEND,
+#ifdef _WIN32
+        BINARY = _O_BINARY,
+#endif
     };
 
     explicit File(const int fd) {
@@ -72,24 +81,32 @@ class File {
         return fd_ != -1;
     }
 
-    ssize_t write(const void *__buf, size_t __n) const {
-        return ::write(fd_, __buf, __n);
+    ssize_t write(const void *_buf, size_t _n) const {
+#ifdef _WIN32
+        return _write(fd_, _buf, static_cast<unsigned int>(_n));
+#else
+        return ::write(fd_, _buf, _n);
+#endif
     }
 
     ssize_t write(const std::string &str) const {
-        return ::write(fd_, str.c_str(), str.length());
+        return write(str.c_str(), str.length());
     }
 
-    ssize_t read(void *__buf, size_t __n) const {
-        return ::read(fd_, __buf, __n);
+    ssize_t read(void *_buf, const size_t _n) const {
+#ifdef _WIN32
+        return _read(fd_, _buf, static_cast<unsigned int>(_n));
+#else
+        return ::read(fd_, _buf, _n);
+#endif
     }
 
-    ssize_t pwrite(const void *__buf, size_t __n, off_t __offset) const {
-        return ::pwrite(fd_, __buf, __n, __offset);
+    ssize_t pwrite(const void *_buf, size_t _n, off_t _offset) const {
+        return ::sw_pwrite(fd_, _buf, _n, _offset);
     }
 
-    ssize_t pread(void *__buf, size_t __n, off_t __offset) const {
-        return ::pread(fd_, __buf, __n, __offset);
+    ssize_t pread(void *_buf, const size_t _n, off_t _offset) const {
+        return ::sw_pread(fd_, _buf, _n, _offset);
     }
 
     size_t write_all(const void *data, size_t len) const;
@@ -101,32 +118,48 @@ class File {
      * Returns length of line on success, -1 otherwise.
      * NOTE: `buf` must be ended with zero.
      */
-    ssize_t read_line(void *__buf, size_t __n) const;
+    ssize_t read_line(void *_buf, size_t _n) const;
 
     std::shared_ptr<String> read_content() const;
 
     bool sync() const {
+#ifdef _WIN32
+        return _commit(fd_) == 0;
+#else
         return ::fsync(fd_) == 0;
+#endif
     }
 
-    bool truncate(size_t size) const {
-        return ::ftruncate(fd_, size) == 0;
+    bool truncate(off_t length) const {
+#ifdef _WIN32
+        return _chsize(fd_, length) == 0;
+#else
+        return ::ftruncate(fd_, length) == 0;
+#endif
     }
 
     off_t set_offset(off_t offset) const {
+#ifdef _WIN32
+        return _lseeki64(fd_, offset, SEEK_SET);
+#else
         return lseek(fd_, offset, SEEK_SET);
+#endif
     }
 
     off_t get_offset() const {
+#ifdef _WIN32
+        return _lseeki64(fd_, 0, SEEK_CUR);
+#else
         return lseek(fd_, 0, SEEK_CUR);
+#endif
     }
 
     bool lock(int operation) const {
-        return ::flock(fd_, operation) == 0;
+        return ::sw_flock(fd_, operation) == 0;
     }
 
     bool unlock() const {
-        return ::flock(fd_, LOCK_UN) == 0;
+        return ::sw_flock(fd_, LOCK_UN) == 0;
     }
 
     ssize_t get_size() const {
@@ -146,7 +179,7 @@ class File {
     }
 
     static bool exists(const std::string &file) {
-        return ::access(file.c_str(), R_OK) == 0;
+        return ::access(file.c_str(), F_OK) == 0;
     }
 
     static bool remove(const std::string &file) {
@@ -160,8 +193,8 @@ class AsyncFile {
   private:
     int fd = -1;
     int flags_ = 0;
-    int mode_ = 0;
-    std::string path_ = "";
+    mode_t mode_ = 0;
+    std::string path_;
 
   public:
     AsyncFile(const std::string &path, int flags, int mode);
@@ -185,6 +218,10 @@ class AsyncFile {
 
     bool ready() const {
         return fd != -1;
+    }
+
+    int get_fd() const {
+        return fd;
     }
 };
 }  // namespace swoole
